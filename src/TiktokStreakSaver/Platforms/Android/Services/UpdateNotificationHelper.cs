@@ -55,6 +55,47 @@ public static class UpdateNotificationHelper
     }
 
     /// <summary>
+    /// Verifies app-level notification permission and channel importance before posting,
+    /// so muted/disabled states do not permanently mark an update version as notified.
+    /// </summary>
+    internal static bool CanPostNotifications(Context context)
+    {
+        try
+        {
+            CreateUpdateNotificationChannel(context);
+
+            var manager = NotificationManagerCompat.From(context);
+            if (!manager.AreNotificationsEnabled())
+                return false;
+
+            if (Build.VERSION.SdkInt >= BuildVersionCodes.O)
+            {
+                var nm = (NotificationManager?)context.GetSystemService(Context.NotificationService);
+                var channel = nm?.GetNotificationChannel(ChannelId);
+                if (channel != null && channel.Importance == NotificationImportance.None)
+                    return false;
+            }
+
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    internal static bool HasNotifiedVersion(string? version)
+    {
+        var clean = UpdateReleaseParser.NormalizeVersion(version);
+        if (string.IsNullOrEmpty(clean))
+            return false;
+
+        var lastNotified = UpdateReleaseParser.NormalizeVersion(
+            Preferences.Default.Get(LastNotifiedUpdateVersionKey, string.Empty));
+        return string.Equals(clean, lastNotified, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
     /// Posts a high-priority update notification with custom sound (new_notification.mp3),
     /// target version, and direct "Install Now" tap action.
     /// </summary>
@@ -62,9 +103,13 @@ public static class UpdateNotificationHelper
     {
         try
         {
-            CreateUpdateNotificationChannel(context);
+            if (!CanPostNotifications(context))
+            {
+                System.Diagnostics.Debug.WriteLine("[UpdateNotification] Notifications disabled or channel blocked; skipping mark-as-notified");
+                return;
+            }
 
-            string cleanVersion = version.TrimStart('v', 'V');
+            string cleanVersion = UpdateReleaseParser.NormalizeVersion(version);
             string title = $"New Update Available: v{cleanVersion}";
             string message = $"TikTok AutoStreak v{cleanVersion} is now available! Tap to review what's new and update.";
 
@@ -76,7 +121,7 @@ public static class UpdateNotificationHelper
 
             var pendingIntent = PendingIntent.GetActivity(
                 context,
-                1001,
+                NotificationId,
                 intent,
                 PendingIntentFlags.UpdateCurrent | PendingIntentFlags.Immutable);
 
@@ -116,40 +161,54 @@ public static class UpdateNotificationHelper
     /// <c>LastRemoteVersionSeen</c> so posting a background notification does not suppress the
     /// in-app update dialog when the user opens the app.
     /// </summary>
-    public static async Task CheckAndNotifyUpdateAsync(Context context, CancellationToken cancellationToken = default)
+    public static Task CheckAndNotifyUpdateAsync(Context context, CancellationToken cancellationToken = default)
+        => TryCheckAndNotifyUpdateAsync(context, cancellationToken);
+
+    /// <summary>
+    /// Returns false only when the remote version lookup failed transiently (so background jobs
+    /// know to reschedule); returns true when up-to-date, notified, or skipped cleanly.
+    /// </summary>
+    internal static async Task<bool> TryCheckAndNotifyUpdateAsync(Context context, CancellationToken cancellationToken = default)
     {
         try
         {
+            if (!CanPostNotifications(context))
+            {
+                System.Diagnostics.Debug.WriteLine("[UpdateCheck] Notifications disabled; deferring background check");
+                return true;
+            }
+
             var updateService = new UpdateService();
             var updateInfo = await updateService.CheckForUpdatesAsync(cancellationToken);
+            if (updateInfo == null)
+                return false;
 
-            if (updateInfo?.HasUpdate != true || string.IsNullOrEmpty(updateInfo.ApkDownloadUrl))
-                return;
+            if (!updateInfo.HasUpdate || string.IsNullOrEmpty(updateInfo.ApkDownloadUrl))
+                return true;
 
-            string remoteVersion = NormalizeVersion(updateInfo.LatestVersion);
-            string currentVersion = NormalizeVersion(AppInfo.Current.VersionString);
-            string lastRemoteSeen = NormalizeVersion(Preferences.Default.Get("LastRemoteVersionSeen", string.Empty));
-            string lastNotified = NormalizeVersion(Preferences.Default.Get(LastNotifiedUpdateVersionKey, string.Empty));
+            string remoteVersion = UpdateReleaseParser.NormalizeVersion(updateInfo.LatestVersion);
+            string currentVersion = UpdateReleaseParser.NormalizeVersion(AppInfo.Current.VersionString);
+            string lastRemoteSeen = UpdateReleaseParser.NormalizeVersion(Preferences.Default.Get("LastRemoteVersionSeen", string.Empty));
 
             if (string.IsNullOrEmpty(remoteVersion)
                 || remoteVersion == currentVersion
                 || remoteVersion == lastRemoteSeen
-                || remoteVersion == lastNotified)
+                || HasNotifiedVersion(remoteVersion))
             {
-                return;
+                return true;
             }
 
             PostUpdateNotification(context, remoteVersion, updateInfo.ApkDownloadUrl);
+            return true;
         }
-        catch (System.OperationCanceledException) { }
+        catch (System.OperationCanceledException)
+        {
+            return false;
+        }
         catch (Exception ex)
         {
             System.Diagnostics.Debug.WriteLine($"[UpdateCheck] Background check error: {ex.Message}");
+            return false;
         }
     }
-
-    private static string NormalizeVersion(string raw)
-        => string.IsNullOrWhiteSpace(raw)
-            ? string.Empty
-            : raw.Trim().TrimStart('v', 'V');
 }

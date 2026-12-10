@@ -1,113 +1,154 @@
-using System.Net.Http.Json;
-using System.Text.Json.Serialization;
+using System.Text.Json;
 
 namespace TiktokStreakSaver.Services;
 
-[Microsoft.Maui.Controls.Internals.Preserve(AllMembers = true)]
-public class GitHubAsset
-{
-    [JsonPropertyName("name")]
-    public string Name { get; set; } = string.Empty;
-
-    [JsonPropertyName("browser_download_url")]
-    public string BrowserDownloadUrl { get; set; } = string.Empty;
-
-    [JsonPropertyName("size")]
-    public long Size { get; set; }
-}
-
-[Microsoft.Maui.Controls.Internals.Preserve(AllMembers = true)]
-public class GitHubRelease
-{
-    [JsonPropertyName("tag_name")]
-    public string TagName { get; set; } = string.Empty;
-
-    [JsonPropertyName("body")]
-    public string Body { get; set; } = string.Empty;
-
-    [JsonPropertyName("html_url")]
-    public string HtmlUrl { get; set; } = string.Empty;
-
-    [JsonPropertyName("assets")]
-    public GitHubAsset[] Assets { get; set; } = [];
-}
-
-[Microsoft.Maui.Controls.Internals.Preserve(AllMembers = true)]
-public class UpdateInfo
-{
-    public bool HasUpdate { get; set; }
-    public string LatestVersion { get; set; } = string.Empty;
-    public string Changelog { get; set; } = string.Empty;
-    public string ReleaseUrl { get; set; } = string.Empty;
-    public string? ApkDownloadUrl { get; set; }
-    public string? IpaDownloadUrl { get; set; }
-}
-
 /// <summary>
 /// Checks GitHub releases for updates (MrblackAIO/TikTok-Auto-Streak).
+/// Uses compile-time JSON source generation for R8/trimming safety and falls back
+/// to GitHub's non-API release redirect if api.github.com is rate-limited.
 /// </summary>
 [Microsoft.Maui.Controls.Internals.Preserve(AllMembers = true)]
 public class UpdateService
 {
-    private static readonly HttpClient HttpClient = new();
+    private static readonly HttpClient HttpClient = CreateApiClient();
+    private static readonly HttpClient NoRedirectClient = CreateNoRedirectClient();
     private const string RepoOwner = "MrblackAIO";
     private const string RepoName = "TikTok-Auto-Streak";
     private static readonly string ApiUrl = $"https://api.github.com/repos/{RepoOwner}/{RepoName}/releases/latest";
+    private static readonly string WebLatestUrl = $"https://github.com/{RepoOwner}/{RepoName}/releases/latest";
 
-    static UpdateService()
+    private static HttpClient CreateApiClient()
     {
-        HttpClient.DefaultRequestHeaders.Add("User-Agent", "TikTokAutoStreak/2.0");
-        HttpClient.Timeout = TimeSpan.FromSeconds(10);
+        var client = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+        client.DefaultRequestHeaders.Add("User-Agent", "TikTokAutoStreak/2.0");
+        client.DefaultRequestHeaders.Add("Accept", "application/vnd.github+json");
+        return client;
+    }
+
+    private static HttpClient CreateNoRedirectClient()
+    {
+        var handler = new HttpClientHandler { AllowAutoRedirect = false };
+        var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(10) };
+        client.DefaultRequestHeaders.Add("User-Agent", "TikTokAutoStreak/2.0");
+        return client;
     }
 
     public async Task<UpdateInfo?> CheckForUpdatesAsync(CancellationToken cancellationToken = default)
     {
-        try
-        {
-            var release = await HttpClient.GetFromJsonAsync<GitHubRelease>(ApiUrl, cancellationToken);
-            if (release == null || string.IsNullOrEmpty(release.TagName))
-                return null;
-
-            string remoteVersionStr = release.TagName.StartsWith("v", StringComparison.OrdinalIgnoreCase)
-                ? release.TagName.Substring(1)
-                : release.TagName;
-
-            if (Version.TryParse(remoteVersionStr, out var remoteVersion) &&
-                Version.TryParse(AppInfo.Current.VersionString, out var localVersion))
-            {
-                var apkAsset = release.Assets.FirstOrDefault(a =>
-                    (a.Name.StartsWith("TikTok-AutoStreak", StringComparison.OrdinalIgnoreCase) ||
-                     a.Name.StartsWith("StreakSaver-", StringComparison.OrdinalIgnoreCase)) &&
-                    a.Name.EndsWith(".apk", StringComparison.OrdinalIgnoreCase))
-                    ?? release.Assets.FirstOrDefault(a =>
-                        a.Name.EndsWith(".apk", StringComparison.OrdinalIgnoreCase));
-
-                var ipaAsset = release.Assets.FirstOrDefault(a =>
-                    a.Name.EndsWith(".ipa", StringComparison.OrdinalIgnoreCase));
-
-                // Only prompt when this platform has a release artifact (avoid Android-only updates on iOS).
+        var currentVersion = AppInfo.Current.VersionString;
 #if IOS
-                bool hasPlatformRelease = ipaAsset != null;
+        const bool isIos = true;
 #else
-                bool hasPlatformRelease = apkAsset != null;
+        const bool isIos = false;
 #endif
 
-                return new UpdateInfo
-                {
-                    HasUpdate = hasPlatformRelease && remoteVersion > localVersion,
-                    LatestVersion = remoteVersionStr,
-                    Changelog = release.Body,
-                    ReleaseUrl = release.HtmlUrl,
-                    ApkDownloadUrl = apkAsset?.BrowserDownloadUrl,
-                    IpaDownloadUrl = ipaAsset?.BrowserDownloadUrl
-                };
+        try
+        {
+            using var response = await HttpClient.GetAsync(ApiUrl, cancellationToken);
+            if (response.IsSuccessStatusCode)
+            {
+                await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+                var release = await JsonSerializer.DeserializeAsync(
+                    stream,
+                    UpdateJsonContext.Default.GitHubRelease,
+                    cancellationToken);
+
+                var parsed = UpdateReleaseParser.ParseRelease(release, currentVersion, isIos);
+                if (parsed != null)
+                    return parsed;
+            }
+            else
+            {
+                System.Diagnostics.Debug.WriteLine(
+                    $"[UpdateService] GitHub API returned {(int)response.StatusCode} ({response.ReasonPhrase}); trying web redirect fallback");
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return null;
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[UpdateService] API check failed: {ex.Message}; trying web redirect fallback");
+        }
+
+#if !IOS
+        return await TryCheckViaWebRedirectAsync(currentVersion, cancellationToken);
+#else
+        return null;
+#endif
+    }
+
+    private static async Task<UpdateInfo?> TryCheckViaWebRedirectAsync(string currentVersion, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Head, WebLatestUrl);
+            using var response = await NoRedirectClient.SendAsync(request, cancellationToken);
+
+            // Some proxies/CDNs disallow HEAD or resolve differently; fall back to header-only GET if not 3xx.
+            Uri? location = response.Headers.Location;
+            if (location == null && (int)response.StatusCode is not (>= 300 and < 400))
+            {
+                using var getRequest = new HttpRequestMessage(HttpMethod.Get, WebLatestUrl);
+                using var getResponse = await NoRedirectClient.SendAsync(
+                    getRequest, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+                location = getResponse.Headers.Location;
             }
 
+            var remoteVersion = UpdateReleaseParser.ParseTagFromRedirectLocation(location);
+            if (string.IsNullOrEmpty(remoteVersion))
+                return null;
+
+            string releasePageUrl = $"https://github.com/{RepoOwner}/{RepoName}/releases/tag/v{remoteVersion}";
+            if (!Version.TryParse(remoteVersion, out var parsedRemote) ||
+                !Version.TryParse(UpdateReleaseParser.NormalizeVersion(currentVersion), out var parsedLocal) ||
+                parsedRemote <= parsedLocal)
+            {
+                return UpdateReleaseParser.BuildFallbackReleaseInfo(remoteVersion, currentVersion, null, releasePageUrl);
+            }
+
+            string[] candidateAssetUrls =
+            [
+                $"https://github.com/{RepoOwner}/{RepoName}/releases/download/v{remoteVersion}/TikTok-AutoStreak-v{remoteVersion}.apk",
+                $"https://github.com/{RepoOwner}/{RepoName}/releases/download/v{remoteVersion}/TikTok-AutoStreak.apk"
+            ];
+
+            string? verifiedApkUrl = null;
+            foreach (var candidateUrl in candidateAssetUrls)
+            {
+                if (await UrlExistsAsync(candidateUrl, cancellationToken))
+                {
+                    verifiedApkUrl = candidateUrl;
+                    break;
+                }
+            }
+
+            return UpdateReleaseParser.BuildFallbackReleaseInfo(
+                remoteVersion, currentVersion, verifiedApkUrl, releasePageUrl);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
             return null;
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[UpdateService] Web redirect fallback failed: {ex.Message}");
+            return null;
+        }
+    }
+
+    private static async Task<bool> UrlExistsAsync(string url, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Head, url);
+            using var resp = await HttpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            return resp.IsSuccessStatusCode;
         }
         catch
         {
-            return null;
+            return false;
         }
     }
 
@@ -166,7 +207,8 @@ public class UpdateService
             using var response = await HttpClient.SendAsync(request);
             if (!response.IsSuccessStatusCode) return null;
 
-            var release = await response.Content.ReadFromJsonAsync<GitHubRelease>();
+            await using var stream = await response.Content.ReadAsStreamAsync();
+            var release = await JsonSerializer.DeserializeAsync(stream, UpdateJsonContext.Default.GitHubRelease);
             return string.IsNullOrWhiteSpace(release?.Body) ? null : release.Body;
         }
         catch

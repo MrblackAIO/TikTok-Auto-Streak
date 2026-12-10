@@ -1,6 +1,6 @@
 <Project>
 <PropertyGroup>
-  <AppDisplayVersion>2.0.21</AppDisplayVersion>
-  <AppBuildVersion>20021</AppBuildVersion>
+  <AppDisplayVersion>2.0.22</AppDisplayVersion>
+  <AppBuildVersion>20022</AppBuildVersion>
 </PropertyGroup>
 </Project>

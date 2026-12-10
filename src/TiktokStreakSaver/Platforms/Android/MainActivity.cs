@@ -36,6 +36,7 @@ namespace TiktokStreakSaver
 
             // Ensure scheduled alarm is armed if active
             TiktokStreakSaver.Platforms.Android.StreakScheduler.EnsureScheduled(this);
+            TiktokStreakSaver.Platforms.Android.Services.UpdateCheckJobService.Schedule(this);
         }
 
         protected override void OnResume()

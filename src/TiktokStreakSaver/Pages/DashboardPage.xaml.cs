@@ -574,8 +574,11 @@ public partial class DashboardPage : ContentPage
             if (Navigation.ModalStack.Any(p => p is AboutPopupPage)) return;
 
             var context = Platform.CurrentActivity ?? Android.App.Application.Context;
-            TiktokStreakSaver.Platforms.Android.Services.UpdateNotificationHelper.PostUpdateNotification(
-                context, remoteVersion, updateCheck.ApkDownloadUrl);
+            if (!TiktokStreakSaver.Platforms.Android.Services.UpdateNotificationHelper.HasNotifiedVersion(remoteVersion))
+            {
+                TiktokStreakSaver.Platforms.Android.Services.UpdateNotificationHelper.PostUpdateNotification(
+                    context, remoteVersion, updateCheck.ApkDownloadUrl);
+            }
 
             await MainThread.InvokeOnMainThreadAsync(async () =>
                 await Navigation.PushModalAsync(new AboutPopupPage(

@@ -877,6 +877,7 @@ public class StreakService : Service
             }
 
             CleanupWebView();
+            UpdateCheckJobService.Schedule(this);
             StopForeground(StopForegroundFlags.Remove);
             StopSelf();
         }
@@ -987,13 +988,14 @@ public class StreakService : Service
             }
 
             CleanupWebView();
+            UpdateCheckJobService.Schedule(this);
 
-            // Await update check with a bounded 4s timeout before StopSelf() destroys the service.
+            // Await update check with a bounded 8s timeout before StopSelf() destroys the service.
             if (!_isCancelRequested && NetworkConnectivity.HasWifiOrCellularValidatedInternet(this))
             {
                 try
                 {
-                    using var updateCts = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+                    using var updateCts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
                     await UpdateNotificationHelper.CheckAndNotifyUpdateAsync(this, updateCts.Token);
                 }
                 catch (Exception ex)

@@ -20,7 +20,7 @@ public class BootReceiver : BroadcastReceiver
             intent.Action == "android.intent.action.QUICKBOOT_POWERON" ||
             intent.Action == Intent.ActionMyPackageReplaced)
         {
-            UpdateCheckJobService.Schedule(context);
+            UpdateCheckJobService.Schedule(context, forceRescheduleAlarm: true);
 
             var settingsService = new SettingsService();
             

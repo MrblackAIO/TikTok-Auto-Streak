@@ -7,15 +7,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
-## [2.0.21] - 2026-12-10
+## [2.0.22] - 2026-12-10
 
 ### Fixed
+- **Closed-App Background Update Notifications**: Fixed background update checks silently failing or being throttled until the user opened the app.
+  - Updated `UpdateService` to deserialize GitHub releases with compile-time source generation (`UpdateJsonContext` / `AppJsonContext`) for R8/trimming safety in Release builds, and added a rate-limit-free `github.com/.../releases/latest` redirect fallback when `api.github.com` returns `403` on shared mobile IPs.
+  - Added `UpdateCheckReceiver` driven by a 4-hour `AlarmManager` allow-while-idle chain (`UpdateCheckJobService.Schedule`, independent of the streak schedule toggle) so background checks run even in Doze or Rare/Restricted App Standby buckets, backed by a `NetCapability.Validated` periodic job (`2003`) and an offline catch-up job (`2005`).
+  - Guarded `UpdateNotificationHelper.PostUpdateNotification` with `CanPostNotifications` so disabled OS notifications or muted channels never prematurely mark `last_notified_update_version`, prevented duplicate foreground re-posting in `DashboardPage.CheckUpdateOnlyAsync`, and increased `StreakService`'s post-run update check timeout from `4s` to `8s`.
 - **Closed-App Background Internet Recovery**: Updated `OfflineRecoveryJobService` to require `NetCapability.Validated` (`NetworkRequest` on API 28+), use `SetExpedited(true)` on API 31+ (with `SetPersisted(true)` fallback), `5m` linear backoff, and a `6s` validation poll; updated `NetworkChangeMonitor` to record the 20-minute throttle only after launch succeeds and dispatch a `1s` exact-alarm (`ActionOfflineRecoveryAlarm`) handoff when Android 12+ throws `ForegroundServiceStartNotAllowedException`; routed unvalidated WebView navigation failures to `FailureReasonNoNetwork` in `StreakService`, preserved active retry alarms in `StreakScheduler.EnsureScheduled`, and checked recovery on `MainActivity.OnResume`.
 - **Midnight Cutoff & Fixed-Schedule Protection (11 PM → 5 AM Misfire)**: Prevented `ScheduleRetryInOneHour` / `TryScheduleRetryOrGiveUp` from scheduling hourly retry alarms past `12:00 AM` via `OfflineRecoveryPolicy`, tagged alarm intents with origin/target dates, and enforced same-day and fixed-schedule floor checks in `AlarmReceiver`, `OfflineRecoveryJobService`, `NetworkChangeMonitor`, and `StreakService`.
 
 ### Added
 - **Run Now Same-Day Cooldown "Override"**: Updated `DashboardPage.OnMasterRunClicked` to prompt `"Override"` / `"Cancel"` when all enabled targets were already messaged today, passing `ExtraOverrideCooldown` to `StreakService` to resend without double-incrementing fallback `StreakCount`.
-- **Policy Unit Tests**: Added `tests/TiktokStreakSaver.Tests` (`net9.0`) covering midnight retry cutoffs, schedule-window guards, network failure classification, and same-day target detection.
+- **Unit Tests**: Added `tests/TiktokStreakSaver.Tests` (`net9.0`) covering `OfflineRecoveryPolicy` and `UpdateReleaseParser` / `UpdateJsonContext`.
 
 ## [2.0.20] - 2026-11-28
 

@@ -16,6 +16,7 @@
 
   <ItemGroup>
     <Compile Include="..\..\src\TiktokStreakSaver\Services\OfflineRecoveryPolicy.cs" Link="Policy\OfflineRecoveryPolicy.cs" />
+    <Compile Include="..\..\src\TiktokStreakSaver\Services\UpdateReleaseParser.cs" Link="Updates\UpdateReleaseParser.cs" />
   </ItemGroup>
 
 </Project>

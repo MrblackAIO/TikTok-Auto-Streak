@@ -10,6 +10,8 @@ namespace TiktokStreakSaver.Services;
 [JsonSerializable(typeof(FriendMessageResult))]
 [JsonSerializable(typeof(Dictionary<string, string>))]
 [JsonSerializable(typeof(ThemeCustomColors))]
+[JsonSerializable(typeof(GitHubRelease))]
+[JsonSerializable(typeof(GitHubAsset))]
 [JsonSourceGenerationOptions(
     PropertyNameCaseInsensitive = true,
     WriteIndented = true,
