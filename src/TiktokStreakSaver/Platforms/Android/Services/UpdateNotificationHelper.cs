@@ -14,6 +14,7 @@ public static class UpdateNotificationHelper
     public const string ChannelName = "App Updates";
     private const int NotificationId = 9001;
     private const string LastNotifiedUpdateVersionKey = "last_notified_update_version";
+    internal const string PendingUpdateChangelogKey = "pending_update_changelog";
 
     /// <summary>
     /// Registers the dedicated custom sound NotificationChannel for updates (API 26+).
@@ -99,7 +100,11 @@ public static class UpdateNotificationHelper
     /// Posts a high-priority update notification with custom sound (new_notification.mp3),
     /// target version, and direct "Install Now" tap action.
     /// </summary>
-    public static void PostUpdateNotification(Context context, string version, string? downloadUrl)
+    public static void PostUpdateNotification(
+        Context context,
+        string version,
+        string? downloadUrl,
+        string? changelog = null)
     {
         try
         {
@@ -110,6 +115,9 @@ public static class UpdateNotificationHelper
             }
 
             string cleanVersion = UpdateReleaseParser.NormalizeVersion(version);
+            string safeChangelog = changelog ?? string.Empty;
+            Preferences.Default.Set(PendingUpdateChangelogKey, safeChangelog);
+
             string title = $"New Update Available: v{cleanVersion}";
             string message = $"TikTok AutoStreak v{cleanVersion} is now available! Tap to review what's new and update.";
 
@@ -117,6 +125,7 @@ public static class UpdateNotificationHelper
             intent.PutExtra("trigger_update", true);
             intent.PutExtra("update_version", cleanVersion);
             intent.PutExtra("update_url", downloadUrl);
+            intent.PutExtra("update_changelog", safeChangelog);
             intent.SetFlags(ActivityFlags.SingleTop | ActivityFlags.ClearTop);
 
             var pendingIntent = PendingIntent.GetActivity(
@@ -198,7 +207,7 @@ public static class UpdateNotificationHelper
                 return true;
             }
 
-            PostUpdateNotification(context, remoteVersion, updateInfo.ApkDownloadUrl);
+            PostUpdateNotification(context, remoteVersion, updateInfo.ApkDownloadUrl, updateInfo.Changelog);
             return true;
         }
         catch (System.OperationCanceledException)

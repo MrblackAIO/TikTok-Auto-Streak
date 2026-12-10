@@ -63,20 +63,42 @@ namespace TiktokStreakSaver
             {
                 var version = intent.GetStringExtra("update_version") ?? "";
                 var url = intent.GetStringExtra("update_url");
+                var changelog = intent.GetStringExtra("update_changelog");
+                if (string.IsNullOrWhiteSpace(changelog))
+                {
+                    changelog = Preferences.Default.Get(
+                        Platforms.Android.Services.UpdateNotificationHelper.PendingUpdateChangelogKey,
+                        string.Empty);
+                }
+
+                // Clear flag on intent so rotation/recreation doesn't re-trigger.
+                intent.RemoveExtra("trigger_update");
 
                 MainThread.BeginInvokeOnMainThread(async () =>
                 {
-                    var modal = new AboutPopupPage(
-                        "App Update",
-                        version,
-                        "",
-                        isUpdate: true,
-                        apkDownloadUrl: url);
+                    var currentRoot = Microsoft.Maui.Controls.Application.Current?.Windows.Count > 0
+                        ? Microsoft.Maui.Controls.Application.Current.Windows[0].Page
+                        : null;
 
-                    if (Microsoft.Maui.Controls.Application.Current?.Windows.Count > 0 &&
-                        Microsoft.Maui.Controls.Application.Current.Windows[0].Page != null)
+                    if (currentRoot is AppShell shellPage)
                     {
-                        await Microsoft.Maui.Controls.Application.Current.Windows[0].Page!.Navigation.PushModalAsync(modal);
+                        if (shellPage.Navigation.ModalStack.Any(p => p is AboutPopupPage))
+                            return;
+
+                        var modal = new AboutPopupPage(
+                            "Update Available!",
+                            version,
+                            changelog ?? string.Empty,
+                            isUpdate: true,
+                            apkDownloadUrl: url);
+                        await shellPage.Navigation.PushModalAsync(modal);
+                    }
+                    else
+                    {
+                        // Cold start still on SplashPage: hand off to DashboardPage once AppShell mounts.
+                        Preferences.Default.Set("PendingNotificationUpdateVersion", version);
+                        Preferences.Default.Set("PendingNotificationUpdateUrl", url ?? string.Empty);
+                        Preferences.Default.Set("PendingNotificationUpdateChangelog", changelog ?? string.Empty);
                     }
                 });
             }

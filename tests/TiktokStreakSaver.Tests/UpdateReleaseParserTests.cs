@@ -93,4 +93,30 @@ public class UpdateReleaseParserTests
         Assert.NotNull(unverified);
         Assert.False(unverified!.HasUpdate);
     }
+
+    [Fact]
+    public void IsHtmlReleaseNotes_DistinguishesHtmlFromMarkdown()
+    {
+        Assert.True(UpdateReleaseParser.IsHtmlReleaseNotes("<h2>What's New</h2><ul><li>Fix</li></ul>"));
+        Assert.False(UpdateReleaseParser.IsHtmlReleaseNotes("## What's New\n- Fix **bug**"));
+        Assert.False(UpdateReleaseParser.IsHtmlReleaseNotes("   "));
+    }
+
+    [Fact]
+    public void SanitizeReleaseHtml_RemovesUnsafeTagsAndLeadingWhatsNewHeading()
+    {
+        const string dirty = """
+            <h2>🔥 What's New in v2.0.23</h2>
+            <script>alert('xss')</script>
+            <h3>Bug Fixes</h3>
+            <ul><li onclick="evil()"><strong>Fix</strong> alert</li></ul>
+            """;
+
+        var clean = UpdateReleaseParser.SanitizeReleaseHtml(dirty);
+        Assert.DoesNotContain("<script", clean, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("onclick", clean, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("What's New", clean, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("<h3>Bug Fixes</h3>", clean);
+        Assert.Contains("<li><strong>Fix</strong> alert</li>", clean);
+    }
 }

@@ -531,6 +531,28 @@ public partial class DashboardPage : ContentPage
                 await CheckUpdateOnlyAsync();
                 return;
             }
+
+            string pendingNotifVersion = NormalizeVersion(Preferences.Default.Get("PendingNotificationUpdateVersion", string.Empty));
+            if (!string.IsNullOrEmpty(pendingNotifVersion))
+            {
+                string pendingNotifUrl = Preferences.Default.Get("PendingNotificationUpdateUrl", string.Empty);
+                string pendingNotifChangelog = Preferences.Default.Get("PendingNotificationUpdateChangelog", string.Empty);
+                Preferences.Default.Remove("PendingNotificationUpdateVersion");
+                Preferences.Default.Remove("PendingNotificationUpdateUrl");
+                Preferences.Default.Remove("PendingNotificationUpdateChangelog");
+
+                if (pendingNotifVersion != currentVersion)
+                {
+                    await MainThread.InvokeOnMainThreadAsync(async () =>
+                        await Navigation.PushModalAsync(new AboutPopupPage(
+                            "Update Available!",
+                            pendingNotifVersion,
+                            pendingNotifChangelog,
+                            true,
+                            string.IsNullOrWhiteSpace(pendingNotifUrl) ? null : pendingNotifUrl)));
+                    return;
+                }
+            }
 #endif
 
             string lastAppSeen = NormalizeVersion(Preferences.Default.Get("LastAppVersionSeen", string.Empty));
@@ -577,7 +599,7 @@ public partial class DashboardPage : ContentPage
             if (!TiktokStreakSaver.Platforms.Android.Services.UpdateNotificationHelper.HasNotifiedVersion(remoteVersion))
             {
                 TiktokStreakSaver.Platforms.Android.Services.UpdateNotificationHelper.PostUpdateNotification(
-                    context, remoteVersion, updateCheck.ApkDownloadUrl);
+                    context, remoteVersion, updateCheck.ApkDownloadUrl, updateCheck.Changelog);
             }
 
             await MainThread.InvokeOnMainThreadAsync(async () =>

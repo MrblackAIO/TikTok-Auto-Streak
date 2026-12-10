@@ -7,6 +7,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [2.0.23] - 2026-12-10
+
+### Fixed
+- **App Update Modal Release Notes Only & HTML Support**: Fixed `AboutPopupPage` showing the Welcome/About/Automation Manual sections during `isUpdate: true` instead of the GitHub Release Notes; hid `SafetyGuideCard`, `AutomationManualCard`, `AboutAppCard`, `EngineStatusCard`, and `PermissionsNoticeStack` in update mode, added HTML release-body detection and safe sanitization (`UpdateReleaseParser.IsHtmlReleaseNotes` / `SanitizeReleaseHtml`) alongside Markdown rendering, propagated `update_changelog` across `UpdateNotificationHelper` and `MainActivity` (with cold-start `SplashPage` handoff to `DashboardPage` and async `GetChangelogForVersionAsync` fallback).
+
+### Added
+- **HTML Release-Body Tests**: Added unit tests for `UpdateReleaseParser.IsHtmlReleaseNotes` and `UpdateReleaseParser.SanitizeReleaseHtml`.
+
 ## [2.0.22] - 2026-12-10
 
 ### Fixed

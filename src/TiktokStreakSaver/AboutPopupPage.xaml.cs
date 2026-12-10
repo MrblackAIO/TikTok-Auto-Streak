@@ -92,6 +92,7 @@ public partial class AboutPopupPage : ContentPage
     private bool _isDownloading = false;
     private CancellationTokenSource? _downloadCts;
     private bool _isFallbackMode = false;
+    private bool _changelogNavigatedHooked = false;
 
     public AboutPopupPage(string title, string version, string changelog, bool isUpdate, string? apkDownloadUrl = null)
     {
@@ -108,37 +109,91 @@ public partial class AboutPopupPage : ContentPage
 
         if (isUpdate)
         {
-            // Update popup: show changelog, hide the tagline subtitle
+            // App Update modal: show ONLY header, release notes, and Later/Install actions.
             SubHeaderLabel.IsVisible = false;
-            if (string.IsNullOrWhiteSpace(changelog))
-                ChangelogBorder.IsVisible = false;
-            else
-                LoadChangelogHtml(changelog);
-
-            bool isMandatory = !string.IsNullOrWhiteSpace(changelog) &&
-                (changelog.Contains("[Mandatory]", StringComparison.OrdinalIgnoreCase) ||
-                 changelog.Contains("[Required]", StringComparison.OrdinalIgnoreCase));
+            SafetyGuideCard.IsVisible = false;
+            AutomationManualCard.IsVisible = false;
+            AboutAppCard.IsVisible = false;
+            EngineStatusCard.IsVisible = false;
+            PermissionsNoticeStack.IsVisible = false;
 
             CloseButton.IsVisible = false;
             UpdateButtonGrid.IsVisible = true;
+            ChangelogBorder.IsVisible = true;
 
-            if (isMandatory)
+            if (!string.IsNullOrWhiteSpace(changelog))
             {
-                LaterButton.IsVisible = false; // Block user from dismissing mandatory updates
+                ApplyReleaseNotesContent(changelog);
+            }
+            else
+            {
+                ChangelogWebView.IsVisible = false;
+                ReleaseNotesStatusLabel.Text = "Loading release notes...";
+                ReleaseNotesStatusLabel.IsVisible = true;
+                _ = LoadReleaseNotesFallbackAsync(cleanVersion);
             }
         }
         else
         {
-            // Welcome popup: hide changelog entirely, show tagline subtitle
+            // Welcome / About & Manual popup: show guide, manual, app info, and engine status.
             ChangelogBorder.IsVisible = false;
             SubHeaderLabel.IsVisible = true;
+            SafetyGuideCard.IsVisible = true;
+            AutomationManualCard.IsVisible = true;
+            AboutAppCard.IsVisible = true;
+            EngineStatusCard.IsVisible = true;
+            PermissionsNoticeStack.IsVisible = true;
 
             CloseButton.IsVisible = true;
             UpdateButtonGrid.IsVisible = false;
-        }
 
-        PopulateManualEntries();
-        PopulateEngineStatusRows(cleanVersion);
+            PopulateManualEntries();
+            PopulateEngineStatusRows(cleanVersion);
+        }
+    }
+
+    private void ApplyReleaseNotesContent(string changelog)
+    {
+        ReleaseNotesStatusLabel.IsVisible = false;
+        ChangelogWebView.IsVisible = true;
+        LoadChangelogHtml(changelog);
+
+        bool isMandatory = changelog.Contains("[Mandatory]", StringComparison.OrdinalIgnoreCase) ||
+                           changelog.Contains("[Required]", StringComparison.OrdinalIgnoreCase);
+        if (isMandatory)
+        {
+            LaterButton.IsVisible = false; // Block user from dismissing mandatory updates
+        }
+    }
+
+    private async Task LoadReleaseNotesFallbackAsync(string cleanVersion)
+    {
+        try
+        {
+            var fetched = await new UpdateService().GetChangelogForVersionAsync(cleanVersion);
+            MainThread.BeginInvokeOnMainThread(() =>
+            {
+                if (!string.IsNullOrWhiteSpace(fetched))
+                {
+                    ApplyReleaseNotesContent(fetched);
+                }
+                else
+                {
+                    ChangelogWebView.IsVisible = false;
+                    ReleaseNotesStatusLabel.Text = "No release notes were provided for this update. Tap Install to continue.";
+                    ReleaseNotesStatusLabel.IsVisible = true;
+                }
+            });
+        }
+        catch
+        {
+            MainThread.BeginInvokeOnMainThread(() =>
+            {
+                ChangelogWebView.IsVisible = false;
+                ReleaseNotesStatusLabel.Text = "Release notes are unavailable right now. Tap Install to update.";
+                ReleaseNotesStatusLabel.IsVisible = true;
+            });
+        }
     }
 
     private void PopulateManualEntries()
@@ -380,7 +435,9 @@ public partial class AboutPopupPage : ContentPage
         string bulletCol = ColorContrastHelper.ToHex(p.Border);
         string onAccent  = ColorContrastHelper.ToHex(p.OnPrimary);
 
-        string bodyHtml = ConvertMarkdownToStructuredHtml(markdown);
+        string bodyHtml = UpdateReleaseParser.IsHtmlReleaseNotes(markdown)
+            ? $"<div class='release-html'>{UpdateReleaseParser.SanitizeReleaseHtml(markdown)}</div>"
+            : ConvertMarkdownToStructuredHtml(markdown);
 
         string html = $@"<!DOCTYPE html>
 <html><head><meta name='viewport' content='width=device-width,initial-scale=1,maximum-scale=1'>
@@ -514,25 +571,94 @@ blockquote{{
   background:{utilBg};
   border-radius:0 6px 6px 0;
 }}
+
+/* ── Direct HTML release-notes formatting ── */
+.release-html h2,.release-html h3{{
+  font-size:15px;font-weight:700;
+  color:{fg};
+  margin:14px 0 8px 0;
+  padding-bottom:6px;
+  border-bottom:1px solid {divider};
+  letter-spacing:-0.2px;
+}}
+.release-html h2:first-child,.release-html h3:first-child{{
+  margin-top:0;
+}}
+.release-html p{{
+  margin:6px 0;
+  color:{fgMuted};
+  font-size:13px;
+  line-height:1.55;
+}}
+.release-html ul,.release-html ol{{
+  list-style:none;
+  padding:0;margin:0 0 10px 0;
+}}
+.release-html ul li{{
+  position:relative;
+  padding:8px 0 8px 18px;
+  font-size:13.5px;
+  line-height:1.5;
+  border-bottom:1px solid {divider};
+}}
+.release-html ul li:last-child{{border-bottom:none;}}
+.release-html ul li::before{{
+  content:'';
+  position:absolute;left:0;top:15px;
+  width:6px;height:6px;
+  border-radius:50%;
+  background:{accent};
+}}
+.release-html ol{{counter-reset:step;}}
+.release-html ol li{{
+  position:relative;
+  padding:8px 0 8px 24px;
+  font-size:13.5px;
+  line-height:1.5;
+  border-bottom:1px solid {divider};
+  counter-increment:step;
+}}
+.release-html ol li:last-child{{border-bottom:none;}}
+.release-html ol li::before{{
+  content:counter(step);
+  position:absolute;left:0;top:8px;
+  width:18px;height:18px;
+  border-radius:50%;
+  background:{accent};
+  color:{onAccent};
+  font-size:11px;font-weight:700;
+  display:flex;align-items:center;justify-content:center;
+}}
+.release-html hr{{
+  border:none;
+  border-top:1px solid {divider};
+  margin:10px 0;
+}}
 </style></head><body>{bodyHtml}</body></html>";
 
         ChangelogWebView.Source = new HtmlWebViewSource { Html = html };
 
         // Auto-size WebView to content
-        ChangelogWebView.Navigated += (s, e) =>
+        if (!_changelogNavigatedHooked)
         {
-            ChangelogWebView.EvaluateJavaScriptAsync("document.body.scrollHeight")
-                .ContinueWith(t =>
+            _changelogNavigatedHooked = true;
+            ChangelogWebView.Navigated += OnChangelogWebViewNavigated;
+        }
+    }
+
+    private void OnChangelogWebViewNavigated(object? sender, WebNavigatedEventArgs e)
+    {
+        ChangelogWebView.EvaluateJavaScriptAsync("document.body.scrollHeight")
+            .ContinueWith(t =>
+            {
+                if (t.Result is string result && double.TryParse(result, out double height) && height > 0)
                 {
-                    if (t.Result is string result && double.TryParse(result, out double height) && height > 0)
+                    MainThread.BeginInvokeOnMainThread(() =>
                     {
-                        MainThread.BeginInvokeOnMainThread(() =>
-                        {
-                            ChangelogWebView.HeightRequest = height + 16;
-                        });
-                    }
-                });
-        };
+                        ChangelogWebView.HeightRequest = height + 16;
+                    });
+                }
+            });
     }
 
     // ── Section-aware Markdown-to-HTML converter ────────────────────────────

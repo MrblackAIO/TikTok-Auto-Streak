@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 
 namespace TiktokStreakSaver.Services;
 
@@ -150,5 +151,64 @@ public static class UpdateReleaseParser
             ReleaseUrl = releasePageUrl,
             ApkDownloadUrl = verifiedApkUrl
         };
+    }
+
+    /// <summary>
+    /// Returns true when the GitHub release body contains block-level HTML formatting tags
+    /// (e.g. &lt;h2&gt;, &lt;ul&gt;, &lt;li&gt;, &lt;p&gt;, &lt;blockquote&gt;, &lt;hr&gt;).
+    /// </summary>
+    public static bool IsHtmlReleaseNotes(string? content)
+    {
+        if (string.IsNullOrWhiteSpace(content))
+            return false;
+
+        return Regex.IsMatch(
+            content,
+            @"<\s*(h[1-6]|ul|ol|li|p|div|blockquote|hr|details|summary|table)\b",
+            RegexOptions.IgnoreCase);
+    }
+
+    /// <summary>
+    /// Strips active content (&lt;script&gt;, &lt;style&gt;, &lt;iframe&gt;, inline event handlers,
+    /// javascript: URLs) and removes a redundant leading "What's New" heading before rendering
+    /// release-note HTML inside the themed WebView.
+    /// </summary>
+    public static string SanitizeReleaseHtml(string? html)
+    {
+        if (string.IsNullOrWhiteSpace(html))
+            return string.Empty;
+
+        string cleaned = Regex.Replace(
+            html,
+            @"<\s*(script|style|iframe|object|embed|form)\b[^>]*>[\s\S]*?<\s*/\s*\1\s*>",
+            string.Empty,
+            RegexOptions.IgnoreCase);
+
+        cleaned = Regex.Replace(
+            cleaned,
+            @"<\s*(script|style|iframe|object|embed)\b[^>]*\/?>",
+            string.Empty,
+            RegexOptions.IgnoreCase);
+
+        cleaned = Regex.Replace(
+            cleaned,
+            @"\s+on[a-z]+\s*=\s*(?:""[^""]*""|'[^']*'|[^\s>]+)",
+            string.Empty,
+            RegexOptions.IgnoreCase);
+
+        cleaned = Regex.Replace(
+            cleaned,
+            @"javascript\s*:",
+            string.Empty,
+            RegexOptions.IgnoreCase);
+
+        // Strip leading redundant "What's New..." heading (already shown in dialog header).
+        cleaned = Regex.Replace(
+            cleaned,
+            @"^\s*<\s*h[12]\b[^>]*>[^<]*what['’]?s\s+new[^<]*<\s*/\s*h[12]\s*>",
+            string.Empty,
+            RegexOptions.IgnoreCase);
+
+        return cleaned.Trim();
     }
 }
