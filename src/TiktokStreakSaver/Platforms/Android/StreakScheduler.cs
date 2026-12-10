@@ -16,7 +16,13 @@ namespace TiktokStreakSaver.Platforms.Android;
 public static class StreakScheduler
 {
     public const string ExtraTargetFriendIds = "target_friend_ids";
+    public const string ExtraIsRetry = "is_retry";
+    public const string ExtraIsRecovery = "is_recovery";
+    public const string ExtraIsFixedTime = "is_fixed_time";
+    public const string ExtraTargetDateTicks = "target_date_ticks";
+    public const string ExtraOverrideCooldown = "override_cooldown";
     private const int AlarmRequestCode = 1001;
+    private const int RecoveryAlarmRequestCode = 1002;
 
     /// <summary>
     /// Schedule the next streak run based on settings
@@ -57,34 +63,45 @@ public static class StreakScheduler
             }
         }
 
-        ScheduleAt(context, nextRunTime);
+        ScheduleAt(context, nextRunTime, isRetry: false, isFixedTime: settingsService.GetUseFixedTime());
         settingsService.SetScheduled(true);
         OfflineRecoveryJobService.SyncWithPendingState(context, settingsService);
     }
 
     /// <summary>
-    /// When the device is offline, retry the streak check in one hour without changing last-run time.
+    /// When the device is offline, retry the streak check in one hour without changing last-run time,
+    /// provided the retry falls on the same calendar day (before 12:00 AM).
     /// </summary>
     public static void ScheduleRetryInOneHour(Context context)
     {
-        ScheduleAt(context, AppTime.Now.AddHours(1));
-        new SettingsService().SetScheduled(true);
+        var now = AppTime.Now;
+        var retryTime = now.AddHours(1);
+        if (retryTime.Date != now.Date)
+        {
+            System.Diagnostics.Debug.WriteLine("StreakScheduler: skipping 1-hour retry because it would cross midnight");
+            return;
+        }
+
+        var settings = new SettingsService();
+        ScheduleAt(context, retryTime, isRetry: true, isFixedTime: settings.GetUseFixedTime());
+        settings.SetScheduled(true);
     }
 
     /// <summary>
-    /// Either schedule a 1-hour retry (if we haven't exhausted the daily retry budget yet)
-    /// or fall back to the normal next-run slot. Tags <see cref="SettingsService.SetLastRunFailed"/>
-    /// so listeners (network change, battery low) know whether a recovery attempt is wanted.
+    /// Either schedule a 1-hour retry (if we haven't exhausted the daily retry budget yet
+    /// and +1 hour stays before 12:00 AM) or fall back to the normal next-run slot.
+    /// Tags <see cref="SettingsService.SetLastRunFailed"/> so listeners know whether a recovery attempt is wanted.
     /// </summary>
     /// <param name="context">Android context used to schedule the alarm.</param>
     /// <param name="reason">Why the run failed (e.g. <see cref="SettingsService.FailureReasonNoNetwork"/>).</param>
     /// <returns>
     /// The 1-based retry attempt number when a retry was scheduled, or 0 when the daily
-    /// budget is exhausted and the next normal-slot run was scheduled instead.
+    /// budget is exhausted (or +1 hour would cross midnight) and the next normal-slot run was scheduled instead.
     /// </returns>
     public static int TryScheduleRetryOrGiveUp(Context context, string reason)
     {
         var settings = new SettingsService();
+        var now = AppTime.Now;
         var isNoNetwork = string.Equals(reason, SettingsService.FailureReasonNoNetwork, StringComparison.Ordinal);
         if (isNoNetwork)
         {
@@ -94,7 +111,7 @@ public static class StreakScheduler
 
         var attempt = settings.IncrementTodayRetryCount();
 
-        if (attempt <= SettingsService.MaxRetriesPerDay)
+        if (OfflineRecoveryPolicy.CanScheduleHourlyRetry(now, attempt, SettingsService.MaxRetriesPerDay))
         {
             ScheduleRetryInOneHour(context);
             settings.SetLastRunFailed(true, reason);
@@ -103,25 +120,31 @@ public static class StreakScheduler
             return attempt;
         }
 
-        // Daily hourly retry budget exhausted — stop hourly alarm retries and re-arm the normal cadence.
-        // Same-day no_network recovery stays active via pending_offline_recovery_date + OfflineRecoveryJobService.
+        // Daily hourly retry budget exhausted or +1 hour would cross midnight (12:00 AM).
+        // Stop hourly alarm retries and re-arm the normal cadence; same-day no_network recovery
+        // stays active via pending_offline_recovery_date + OfflineRecoveryJobService until 11:59:59 PM today.
         settings.SetLastRunFailed(false, null);
         ScheduleNextRun(context);
         System.Diagnostics.Debug.WriteLine(
-            $"StreakScheduler: retry budget exhausted ({SettingsService.MaxRetriesPerDay}), falling back to normal next-run slot");
+            attempt <= SettingsService.MaxRetriesPerDay
+                ? "StreakScheduler: +1h retry would cross midnight; falling back to normal next-run slot"
+                : $"StreakScheduler: retry budget exhausted ({SettingsService.MaxRetriesPerDay}), falling back to normal next-run slot");
         return 0;
     }
 
     /// <summary>
     /// Schedule a run at a specific time
     /// </summary>
-    public static void ScheduleAt(Context context, DateTime triggerTime)
+    public static void ScheduleAt(Context context, DateTime triggerTime, bool isRetry = false, bool isFixedTime = false)
     {
         var alarmManager = (AlarmManager?)context.GetSystemService(Context.AlarmService);
         if (alarmManager == null) return;
 
         var intent = new Intent(context, typeof(AlarmReceiver));
         intent.SetAction(AlarmReceiver.ActionStreakAlarm);
+        intent.PutExtra(ExtraIsRetry, isRetry);
+        intent.PutExtra(ExtraIsFixedTime, isFixedTime);
+        intent.PutExtra(ExtraTargetDateTicks, triggerTime.Date.Ticks);
 
         var pendingIntent = PendingIntent.GetBroadcast(
             context,
@@ -134,7 +157,53 @@ public static class StreakScheduler
 
         // Convert to milliseconds since epoch anchored in the effective app timezone (device or PHT fallback).
         var triggerAtMillis = AppTime.ToAppDateTimeOffset(triggerTime).ToUnixTimeMilliseconds();
+        ScheduleExactOrFallback(alarmManager, triggerAtMillis, pendingIntent);
 
+        System.Diagnostics.Debug.WriteLine($"StreakScheduler: Scheduled next run at {triggerTime} (retry={isRetry}, fixed={isFixedTime})");
+    }
+
+    /// <summary>
+    /// Schedules a 1-second one-shot exact alarm on a dedicated request code to launch same-day
+    /// offline recovery with Android 12+'s exact-alarm foreground service exemption without
+    /// overwriting the primary daily/retry alarm.
+    /// </summary>
+    internal static bool ScheduleImmediateRecoveryAlarm(Context context)
+    {
+        try
+        {
+            var alarmManager = (AlarmManager?)context.GetSystemService(Context.AlarmService);
+            if (alarmManager == null || !CanScheduleExactAlarms(context))
+                return false;
+
+            var now = AppTime.Now;
+            var intent = new Intent(context, typeof(AlarmReceiver));
+            intent.SetAction(AlarmReceiver.ActionOfflineRecoveryAlarm);
+            intent.PutExtra(ExtraIsRecovery, true);
+            intent.PutExtra(ExtraTargetDateTicks, now.Date.Ticks);
+
+            var pendingIntent = PendingIntent.GetBroadcast(
+                context,
+                RecoveryAlarmRequestCode,
+                intent,
+                PendingIntentFlags.UpdateCurrent | PendingIntentFlags.Immutable);
+
+            if (pendingIntent == null)
+                return false;
+
+            var triggerAtMillis = AppTime.ToAppDateTimeOffset(now.AddSeconds(1)).ToUnixTimeMilliseconds();
+            ScheduleExactOrFallback(alarmManager, triggerAtMillis, pendingIntent);
+            System.Diagnostics.Debug.WriteLine("StreakScheduler: Scheduled immediate exact recovery alarm (+1s)");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"StreakScheduler.ScheduleImmediateRecoveryAlarm failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    private static void ScheduleExactOrFallback(AlarmManager alarmManager, long triggerAtMillis, PendingIntent pendingIntent)
+    {
         // Use exact alarm for precise timing. Some Android 12+ / HyperOS builds throw
         // SecurityException from SetExact* even after CanScheduleExactAlarms() is true.
         try
@@ -175,8 +244,6 @@ public static class StreakScheduler
                 alarmManager.Set(AlarmType.RtcWakeup, triggerAtMillis, pendingIntent);
             }
         }
-
-        System.Diagnostics.Debug.WriteLine($"StreakScheduler: Scheduled next run at {triggerTime}");
     }
 
     /// <summary>
@@ -187,41 +254,49 @@ public static class StreakScheduler
         var alarmManager = (AlarmManager?)context.GetSystemService(Context.AlarmService);
         if (alarmManager != null)
         {
-            var intent = new Intent(context, typeof(AlarmReceiver));
-            intent.SetAction(AlarmReceiver.ActionStreakAlarm);
-
-            var pendingIntent = PendingIntent.GetBroadcast(
-                context,
-                AlarmRequestCode,
-                intent,
-                PendingIntentFlags.UpdateCurrent | PendingIntentFlags.Immutable
-            );
-
-            if (pendingIntent != null)
-            {
-                alarmManager.Cancel(pendingIntent);
-            }
+            CancelAlarmIntent(context, alarmManager, AlarmReceiver.ActionStreakAlarm, AlarmRequestCode);
+            CancelAlarmIntent(context, alarmManager, AlarmReceiver.ActionOfflineRecoveryAlarm, RecoveryAlarmRequestCode);
         }
 
         OfflineRecoveryJobService.Cancel(context);
 
         var settingsService = new SettingsService();
-        settingsService.ClearOfflineRecoveryPending();
+        settingsService.ClearRetryAndOfflineRecoveryState();
         settingsService.SetScheduled(false);
 
         System.Diagnostics.Debug.WriteLine("StreakScheduler: Schedule cancelled");
+    }
+
+    private static void CancelAlarmIntent(Context context, AlarmManager alarmManager, string action, int requestCode)
+    {
+        var intent = new Intent(context, typeof(AlarmReceiver));
+        intent.SetAction(action);
+
+        var pendingIntent = PendingIntent.GetBroadcast(
+            context,
+            requestCode,
+            intent,
+            PendingIntentFlags.NoCreate | PendingIntentFlags.Immutable);
+
+        if (pendingIntent != null)
+        {
+            alarmManager.Cancel(pendingIntent);
+            pendingIntent.Cancel();
+        }
     }
 
     /// <summary>
     /// Run the service immediately. Returns false if automation is already running.
     /// The existing daily schedule is left intact.
     /// </summary>
-    public static bool RunNow(Context context)
+    public static bool RunNow(Context context, bool overrideCooldown = false)
     {
         if (StreakService.IsRunning)
             return false;
 
         var serviceIntent = new Intent(context, typeof(StreakService));
+        if (overrideCooldown)
+            serviceIntent.PutExtra(ExtraOverrideCooldown, true);
 
         if (Build.VERSION.SdkInt >= BuildVersionCodes.O)
             context.StartForegroundService(serviceIntent);
@@ -380,7 +455,12 @@ public static class StreakScheduler
         var settingsService = new SettingsService();
         if (settingsService.IsScheduled())
         {
-            ScheduleNextRun(context);
+            // Preserve an active in-day 1-hour retry alarm rather than overwriting it with tomorrow's slot.
+            bool activeInDayRetry = IsAlarmArmed(context) && settingsService.GetLastRunFailedToday();
+            if (!activeInDayRetry)
+            {
+                ScheduleNextRun(context);
+            }
         }
         OfflineRecoveryJobService.SyncWithPendingState(context, settingsService);
     }

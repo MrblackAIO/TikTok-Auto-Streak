@@ -23,6 +23,7 @@ internal static class NetworkChangeMonitor
         Triggered,
         AlreadyRunning,
         ThrottledOrOffline,
+        BlockedByOs,
         NotNeeded
     }
 
@@ -75,10 +76,10 @@ internal static class NetworkChangeMonitor
     /// </summary>
     internal static RecoveryTriggerOutcome TryTriggerOfflineRecovery(Context context, string source)
     {
+        var settings = new SettingsService();
+
         try
         {
-            var settings = new SettingsService();
-
             if (!settings.IsScheduled())
             {
                 settings.ClearOfflineRecoveryPending();
@@ -100,6 +101,15 @@ internal static class NetworkChangeMonitor
                     return RecoveryTriggerOutcome.NotNeeded;
             }
 
+            if (!settings.IsOfflineRecoveryAllowedForCurrentSchedule())
+            {
+                System.Diagnostics.Debug.WriteLine(
+                    $"NetworkChangeMonitor ({source}): blocked — before today's fixed schedule window");
+                settings.ClearRetryAndOfflineRecoveryState();
+                OfflineRecoveryJobService.Cancel(context);
+                return RecoveryTriggerOutcome.NotNeeded;
+            }
+
             if (StreakService.IsRunning)
                 return RecoveryTriggerOutcome.AlreadyRunning;
 
@@ -107,9 +117,10 @@ internal static class NetworkChangeMonitor
             if (!NetworkConnectivity.HasWifiOrCellularValidatedInternet(context))
                 return RecoveryTriggerOutcome.ThrottledOrOffline;
 
+            DateTime nowUtc;
             lock (_lock)
             {
-                var nowUtc = DateTime.UtcNow;
+                nowUtc = DateTime.UtcNow;
                 var persistedLastUtc = settings.GetLastNetworkRecoveryUtc();
                 var lastAttemptUtc = persistedLastUtc > _lastRecoveryAttemptUtc
                     ? persistedLastUtc
@@ -121,9 +132,6 @@ internal static class NetworkChangeMonitor
                         $"NetworkChangeMonitor ({source}): throttled — last attempt too recent ({(nowUtc - lastAttemptUtc).TotalMinutes:F1}m ago)");
                     return RecoveryTriggerOutcome.ThrottledOrOffline;
                 }
-
-                _lastRecoveryAttemptUtc = nowUtc;
-                settings.SetLastNetworkRecoveryUtc(nowUtc);
             }
 
             var reason = offlineRecoveryPending
@@ -132,16 +140,29 @@ internal static class NetworkChangeMonitor
             System.Diagnostics.Debug.WriteLine(
                 $"NetworkChangeMonitor ({source}): network restored, starting recovery run (reason: {reason})");
 
-            return StreakScheduler.RunNow(context)
-                ? RecoveryTriggerOutcome.Triggered
-                : RecoveryTriggerOutcome.AlreadyRunning;
+            if (!StreakScheduler.RunNow(context))
+                return RecoveryTriggerOutcome.AlreadyRunning;
+
+            RecordRecoveryAttemptUtc(settings, nowUtc);
+            return RecoveryTriggerOutcome.Triggered;
         }
         catch (ForegroundServiceStartNotAllowedException ex) when (Build.VERSION.SdkInt >= BuildVersionCodes.S)
         {
             System.Diagnostics.Debug.WriteLine(
                 $"NetworkChangeMonitor ({source}): foreground service blocked from background — {ex.Message}");
-            PostBlockedRecoveryNotificationOnceToday(context);
-            return RecoveryTriggerOutcome.ThrottledOrOffline;
+
+            // Exact alarms carry an official Android 12+ background FGS exemption.
+            if (StreakScheduler.CanScheduleExactAlarms(context) &&
+                StreakScheduler.ScheduleImmediateRecoveryAlarm(context))
+            {
+                RecordRecoveryAttemptUtc(settings, DateTime.UtcNow);
+                System.Diagnostics.Debug.WriteLine(
+                    $"NetworkChangeMonitor ({source}): dispatched recovery via exact-alarm FGS exemption");
+                return RecoveryTriggerOutcome.Triggered;
+            }
+
+            NotifyBlockedRecoveryOnceToday(context);
+            return RecoveryTriggerOutcome.BlockedByOs;
         }
         catch (Exception ex)
         {
@@ -149,6 +170,18 @@ internal static class NetworkChangeMonitor
             return RecoveryTriggerOutcome.ThrottledOrOffline;
         }
     }
+
+    private static void RecordRecoveryAttemptUtc(SettingsService settings, DateTime utcNow)
+    {
+        lock (_lock)
+        {
+            _lastRecoveryAttemptUtc = utcNow;
+        }
+        settings.SetLastNetworkRecoveryUtc(utcNow);
+    }
+
+    internal static void NotifyBlockedRecoveryOnceToday(Context context) =>
+        PostBlockedRecoveryNotificationOnceToday(context);
 
     private static void PostBlockedRecoveryNotificationOnceToday(Context context)
     {

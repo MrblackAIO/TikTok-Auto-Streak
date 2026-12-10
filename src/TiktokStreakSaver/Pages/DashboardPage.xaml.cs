@@ -780,10 +780,19 @@ public partial class DashboardPage : ContentPage
             return;
         }
 
+        bool allAlreadySentToday = OfflineRecoveryPolicy.AreAllTargetsSentToday(
+            friends.Select(f => f.LastMessageSent).ToList(),
+            AppTime.Today);
+
+        string dialogMessage = allAlreadySentToday
+            ? $"All {friends.Count} message{(friends.Count != 1 ? "s were" : " was")} already sent today. Do you want to send again?"
+            : $"This will send your streak message to {friends.Count} friend{(friends.Count != 1 ? "s" : "")}. Continue?";
+        string acceptButton = allAlreadySentToday ? "Override" : "Run";
+
         var confirm = await DisplayAlert(
             "Run Now",
-            $"This will send your streak message to {friends.Count} friend{(friends.Count != 1 ? "s" : "")}. Continue?",
-            "Run", "Cancel");
+            dialogMessage,
+            acceptButton, "Cancel");
         if (!confirm) return;
 
         _messageDraft = MessageEditor.Text ?? _messageDraft;
@@ -796,7 +805,7 @@ public partial class DashboardPage : ContentPage
 
         var context = Platform.CurrentActivity ?? Android.App.Application.Context;
 
-        bool started = TiktokStreakSaver.Platforms.Android.StreakScheduler.RunNow(context);
+        bool started = TiktokStreakSaver.Platforms.Android.StreakScheduler.RunNow(context, overrideCooldown: allAlreadySentToday);
         if (started)
         {
             await DisplayAlert("Started", "Streak run started. Check the notification for progress.", "OK");

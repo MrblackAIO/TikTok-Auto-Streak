@@ -1,16 +1,16 @@
 using Android.App;
 using Android.App.Job;
 using Android.Content;
+using Android.Net;
 using Android.OS;
 using TiktokStreakSaver.Services;
 
 namespace TiktokStreakSaver.Platforms.Android.Services;
 
 /// <summary>
-/// Persistent <see cref="JobService"/> that wakes the app when internet connectivity
-/// (<see cref="NetworkType.Any"/>) is restored after same-day <c>no_network</c> failures,
-/// even if the OS killed the app process during a multi-hour outage or exhausted the
-/// 3 hourly <see cref="AlarmManager"/> retries.
+/// Persistent <see cref="JobService"/> that wakes the app when validated internet connectivity
+/// is restored after same-day <c>no_network</c> failures, even if the OS killed the app process
+/// during a multi-hour outage or exhausted the 3 hourly <see cref="AlarmManager"/> retries.
 /// </summary>
 [Service(
     Name = AppConstants.PackageName + ".Services.OfflineRecoveryJobService",
@@ -20,13 +20,13 @@ namespace TiktokStreakSaver.Platforms.Android.Services;
 public class OfflineRecoveryJobService : JobService
 {
     public const int JobId = 2002;
-    private const long BackoffMillis = 15L * 60L * 1000L;
+    private const long BackoffMillis = 5L * 60L * 1000L;
     private readonly object _jobLock = new();
     private CancellationTokenSource? _jobCts;
 
     /// <summary>
-    /// Arm the persistent connectivity job if one is not already pending.
-    /// Avoiding re-scheduling an existing pending job preserves exponential backoff
+    /// Arm the connectivity recovery job if one is not already pending.
+    /// Avoiding re-scheduling an existing pending job preserves backoff
     /// during captive portals or flapping networks.
     /// </summary>
     public static void Schedule(Context context)
@@ -46,13 +46,24 @@ public class OfflineRecoveryJobService : JobService
                 return;
             }
 
-            var component = new ComponentName(context, Java.Lang.Class.FromType(typeof(OfflineRecoveryJobService)));
-            var builder = new JobInfo.Builder(JobId, component)
-                .SetRequiredNetworkType(NetworkType.Any)
-                .SetPersisted(true)
-                .SetBackoffCriteria(BackoffMillis, BackoffPolicy.Exponential);
+            if (Build.VERSION.SdkInt >= BuildVersionCodes.S)
+            {
+                try
+                {
+                    var expeditedJob = BuildRecoveryJobInfo(context, expedited: true);
+                    if (expeditedJob != null && scheduler.Schedule(expeditedJob) == JobScheduler.ResultSuccess)
+                    {
+                        System.Diagnostics.Debug.WriteLine("OfflineRecoveryJobService: scheduled expedited validated recovery job");
+                        return;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine($"OfflineRecoveryJobService: expedited schedule fallback — {ex.Message}");
+                }
+            }
 
-            var job = builder.Build();
+            var job = BuildRecoveryJobInfo(context, expedited: false);
             if (job == null)
             {
                 System.Diagnostics.Debug.WriteLine("OfflineRecoveryJobService: JobInfo.Builder.Build() returned null");
@@ -66,6 +77,42 @@ public class OfflineRecoveryJobService : JobService
         {
             System.Diagnostics.Debug.WriteLine($"OfflineRecoveryJobService.Schedule failed: {ex.Message}");
         }
+    }
+
+    private static JobInfo? BuildRecoveryJobInfo(Context context, bool expedited)
+    {
+        var component = new ComponentName(context, Java.Lang.Class.FromType(typeof(OfflineRecoveryJobService)));
+        var builder = new JobInfo.Builder(JobId, component)
+            .SetBackoffCriteria(BackoffMillis, BackoffPolicy.Linear);
+
+        if (Build.VERSION.SdkInt >= BuildVersionCodes.P)
+        {
+            var networkRequest = new NetworkRequest.Builder()
+                .AddCapability(NetCapability.Internet)
+                .AddCapability(NetCapability.Validated)
+                .Build();
+
+            if (networkRequest != null)
+                builder.SetRequiredNetwork(networkRequest);
+            else
+                builder.SetRequiredNetworkType(NetworkType.Any);
+        }
+        else
+        {
+            builder.SetRequiredNetworkType(NetworkType.Any);
+        }
+
+        if (expedited && Build.VERSION.SdkInt >= BuildVersionCodes.S)
+        {
+            // Android forbids SetPersisted(true) on expedited jobs; BootReceiver re-arms on reboot.
+            builder.SetExpedited(true);
+        }
+        else
+        {
+            builder.SetPersisted(true);
+        }
+
+        return builder.Build();
     }
 
     /// <summary>Cancel any pending same-day offline recovery job.</summary>
@@ -84,17 +131,21 @@ public class OfflineRecoveryJobService : JobService
 
     /// <summary>
     /// Ensures the persistent job state matches current scheduled and same-day recovery flags,
-    /// cleaning up stale jobs from previous calendar days.
+    /// cleaning up stale jobs from previous calendar days or outside the schedule window.
     /// </summary>
     internal static void SyncWithPendingState(Context context, SettingsService settings)
     {
-        if (settings.IsScheduled() && settings.HasPendingOfflineRecoveryToday())
+        bool recoveryValid = settings.IsScheduled()
+                             && settings.HasPendingOfflineRecoveryToday()
+                             && settings.IsOfflineRecoveryAllowedForCurrentSchedule();
+
+        if (recoveryValid)
         {
             Schedule(context);
         }
         else
         {
-            if (!settings.HasPendingOfflineRecoveryToday())
+            if (!settings.HasPendingOfflineRecoveryToday() || !settings.IsOfflineRecoveryAllowedForCurrentSchedule())
                 settings.ClearOfflineRecoveryPending();
             Cancel(context);
         }
@@ -117,10 +168,21 @@ public class OfflineRecoveryJobService : JobService
             bool wantsReschedule = false;
             try
             {
-                // NetworkType.Any often fires slightly before Android completes its captive-portal
-                // / DNS validation probe. Poll briefly so real Wi-Fi/data isn't forced into 15m backoff.
+                var preSettings = new SettingsService();
+                if (!preSettings.IsScheduled()
+                    || !preSettings.HasPendingOfflineRecoveryToday()
+                    || !preSettings.IsOfflineRecoveryAllowedForCurrentSchedule())
+                {
+                    preSettings.ClearOfflineRecoveryPending();
+                    Cancel(this);
+                    if (!ct.IsCancellationRequested)
+                        JobFinished(@params, wantsReschedule: false);
+                    return;
+                }
+
+                // Poll briefly in case Android's validation probe is still completing during wakeup.
                 await NetworkConnectivity.WaitForValidatedInternetAsync(
-                    this, maxWaitMs: 3000, pollIntervalMs: 500, cancellationToken: ct);
+                    this, maxWaitMs: 6000, pollIntervalMs: 500, cancellationToken: ct);
 
                 if (ct.IsCancellationRequested)
                     return;
@@ -128,14 +190,16 @@ public class OfflineRecoveryJobService : JobService
                 var outcome = NetworkChangeMonitor.TryTriggerOfflineRecovery(this, "JobScheduler");
                 if (outcome == NetworkChangeMonitor.RecoveryTriggerOutcome.Triggered)
                 {
-                    // Hold JobScheduler's wakelock briefly so StreakService.OnCreate() acquires
+                    // Hold JobScheduler's wakelock briefly so StreakService / AlarmReceiver acquires
                     // its own foreground notification and WakeLock cleanly.
                     await Task.Delay(3000, ct);
                 }
                 else if (outcome == NetworkChangeMonitor.RecoveryTriggerOutcome.ThrottledOrOffline)
                 {
                     var settings = new SettingsService();
-                    if (settings.IsScheduled() && settings.HasPendingOfflineRecoveryToday())
+                    if (settings.IsScheduled()
+                        && settings.HasPendingOfflineRecoveryToday()
+                        && settings.IsOfflineRecoveryAllowedForCurrentSchedule())
                     {
                         wantsReschedule = true;
                     }
@@ -179,6 +243,8 @@ public class OfflineRecoveryJobService : JobService
         }
 
         var settings = new SettingsService();
-        return settings.IsScheduled() && settings.HasPendingOfflineRecoveryToday();
+        return settings.IsScheduled()
+               && settings.HasPendingOfflineRecoveryToday()
+               && settings.IsOfflineRecoveryAllowedForCurrentSchedule();
     }
 }

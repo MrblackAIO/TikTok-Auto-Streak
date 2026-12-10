@@ -42,6 +42,12 @@ namespace TiktokStreakSaver
         {
             base.OnResume();
             Services.ThemeService.Current.ApplyPlatformSystemBars();
+
+            if (Platforms.Android.Services.NetworkConnectivity.HasWifiOrCellularValidatedInternet(this) &&
+                new Services.SettingsService().HasPendingOfflineRecoveryToday())
+            {
+                Platforms.Android.Services.NetworkChangeMonitor.TryTriggerOfflineRecovery(this, "MainActivity.OnResume");
+            }
         }
 
         protected override void OnNewIntent(Intent? intent)

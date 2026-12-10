@@ -47,6 +47,9 @@ public class StreakService : Service
     private bool _isCancelRequested = false;
     private bool _automationStarted = false;
     private bool _isCompleted = false;
+    private bool _overrideCooldown = false;
+    private bool _isRetryOrRecoveryRun = false;
+    private DateTime? _expectedTargetDate = null;
 
     // ── Run-level mutex: prevents concurrent automation sessions ──
     private static volatile bool _isRunning = false;
@@ -119,6 +122,34 @@ public class StreakService : Service
         // Ensure we're in foreground mode (in case OnCreate didn't complete it)
         StartForegroundServiceImmediate();
 
+        bool isRetry = intent?.GetBooleanExtra(StreakScheduler.ExtraIsRetry, false) ?? false;
+        bool isRecovery = intent?.GetBooleanExtra(StreakScheduler.ExtraIsRecovery, false) ?? false;
+        long targetDateTicks = intent?.GetLongExtra(StreakScheduler.ExtraTargetDateTicks, 0L) ?? 0L;
+        DateTime? expectedTargetDate = targetDateTicks > 0L
+            ? new DateTime(targetDateTicks, DateTimeKind.Unspecified).Date
+            : null;
+        bool isRetryOrRecovery = isRetry || isRecovery;
+
+        if (isRetryOrRecovery)
+        {
+            var settings = _settingsService ?? new SettingsService();
+            var now = AppTime.Now;
+            bool dateMismatch = expectedTargetDate.HasValue && expectedTargetDate.Value.Date != now.Date;
+            if (dateMismatch || !settings.IsOfflineRecoveryAllowedForCurrentSchedule(now))
+            {
+                AppLog("SYSTEM", "-", "Discarded stale/cross-midnight retry or recovery run");
+                settings.ClearRetryAndOfflineRecoveryState();
+                OfflineRecoveryJobService.Cancel(this);
+                if (!_isRunning)
+                {
+                    _isCompleted = true;
+                    StopForeground(StopForegroundFlags.Remove);
+                    StopSelf();
+                }
+                return StartCommandResult.NotSticky;
+            }
+        }
+
         // ── Run-level mutex: ignore duplicate starts while a session is active ──
         // IMPORTANT: Do not StopSelf() here — a second start (e.g. alarm + Run now) would kill the in-flight run.
         lock (_runLock)
@@ -131,6 +162,10 @@ public class StreakService : Service
             _isRunning = true;
             _runGeneration++;
         }
+
+        _overrideCooldown = intent?.GetBooleanExtra(StreakScheduler.ExtraOverrideCooldown, false) ?? false;
+        _isRetryOrRecoveryRun = isRetryOrRecovery;
+        _expectedTargetDate = expectedTargetDate;
 
         var targetIds = intent?.GetStringExtra(StreakScheduler.ExtraTargetFriendIds);
         _targetFriendIds = string.IsNullOrWhiteSpace(targetIds)
@@ -323,9 +358,15 @@ public class StreakService : Service
             }
             var today = AppTime.Today;
 
+            if (_overrideCooldown)
+            {
+                AppLog("SYSTEM", "-", "Manual Override active — ignoring same-day cooldown");
+            }
+
             foreach (var friend in allEnabled)
             {
                 if (!isTargetedRetry &&
+                    !_overrideCooldown &&
                     friend.LastMessageSent.HasValue &&
                     friend.LastMessageSent.Value.Date == today)
                 {
@@ -433,7 +474,17 @@ public class StreakService : Service
                             {
                                 if (!(_webView?.Url ?? "").Contains("tiktok.com/messages"))
                                 {
-                                    CompleteService(false, "Could not navigate to tiktok.com/messages");
+                                    if (OfflineRecoveryPolicy.ShouldMarkNoNetworkForNavigationFailure(
+                                            NetworkConnectivity.HasWifiOrCellularInternet(this),
+                                            NetworkConnectivity.HasWifiOrCellularValidatedInternet(this)))
+                                    {
+                                        AppLog("NETWORK", "-", "Navigation failed without validated internet — arming offline recovery");
+                                        CompleteSkippedNoNetwork();
+                                    }
+                                    else
+                                    {
+                                        CompleteService(false, "Could not navigate to tiktok.com/messages");
+                                    }
                                 }
                             }, 5000);
                         }
@@ -711,6 +762,8 @@ public class StreakService : Service
             return;
         }
 
+        bool alreadySentTodayBeforeSend = friend.LastMessageSent.HasValue
+                                          && friend.LastMessageSent.Value.Date == AppTime.Today;
         friend.SuccessCount++;
         friend.ConsecutiveFailures = 0;
         friend.LastMessageSent = AppTime.Now;
@@ -720,10 +773,14 @@ public class StreakService : Service
             friend.StreakCount = streakCount;
             AppLog("STREAK", label, $"Live streak synchronized: {streakCount} days");
         }
-        else
+        else if (!alreadySentTodayBeforeSend)
         {
             friend.StreakCount = friend.StreakCount > 0 ? friend.StreakCount + 1 : Math.Max(1, friend.SuccessCount);
             AppLog("STREAK", label, $"Streak incremented: {friend.StreakCount} days");
+        }
+        else
+        {
+            AppLog("STREAK", label, $"Override resend completed (streak preserved at {friend.StreakCount} days)");
         }
 
         AppLog("SUCCESS", label, "Message sent");
@@ -797,8 +854,11 @@ public class StreakService : Service
             }
             else
             {
+                bool stoppedAtMidnight = (_settingsService?.GetTodayRetryCount() ?? 0) <= max;
                 title = "TikTok AutoStreak — waiting for internet";
-                body = $"No Wi‑Fi or mobile data after {max} hourly retries. Will automatically retry today once internet returns, or on the next scheduled run.";
+                body = stoppedAtMidnight
+                    ? "No Wi‑Fi or mobile data. Hourly retry skipped past 12:00 AM; will retry today if internet returns before midnight, or on the next scheduled run."
+                    : $"No Wi‑Fi or mobile data after {max} hourly retries. Will automatically retry today once internet returns, or on the next scheduled run.";
                 UpdateNotification("Waiting for internet — will retry automatically today");
             }
 
@@ -905,11 +965,14 @@ public class StreakService : Service
                 }
                 else
                 {
-                    var attempt = StreakScheduler.TryScheduleRetryOrGiveUp(this, SettingsService.FailureReasonSendError);
+                    var failureReason = NetworkConnectivity.HasWifiOrCellularValidatedInternet(this)
+                        ? SettingsService.FailureReasonSendError
+                        : SettingsService.FailureReasonNoNetwork;
+                    var attempt = StreakScheduler.TryScheduleRetryOrGiveUp(this, failureReason);
                     if (attempt > 0)
-                        AppLog("SYSTEM", "-", $"Run had errors — scheduled hourly retry {attempt}/{SettingsService.MaxRetriesPerDay}");
+                        AppLog("SYSTEM", "-", $"Run had errors — scheduled hourly retry {attempt}/{SettingsService.MaxRetriesPerDay} ({failureReason})");
                     else
-                        AppLog("SYSTEM", "-", $"Run had errors — retry budget exhausted, normal next-run slot scheduled");
+                        AppLog("SYSTEM", "-", $"Run had errors — normal next-run slot scheduled ({failureReason})");
                 }
             }
 

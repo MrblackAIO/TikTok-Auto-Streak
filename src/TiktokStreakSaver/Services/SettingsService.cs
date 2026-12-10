@@ -813,6 +813,30 @@ public class SettingsService
     }
 
     /// <summary>
+    /// Verifies that automatic retry/offline recovery is permitted right now under the active
+    /// schedule (for fixed-time schedules, today's scheduled time must have already arrived).
+    /// </summary>
+    public bool IsOfflineRecoveryAllowedForCurrentSchedule(DateTime? nowOverride = null)
+    {
+        var now = nowOverride ?? AppTime.Now;
+        return OfflineRecoveryPolicy.IsRecoveryAllowedForSchedule(
+            now,
+            GetUseFixedTime(),
+            GetFixedTimeHour(),
+            GetFixedTimeMinute());
+    }
+
+    /// <summary>
+    /// Clears both the same-day offline recovery marker and any in-day last-run failure flags.
+    /// Used when discarding stale or cross-midnight recovery/retry state.
+    /// </summary>
+    public void ClearRetryAndOfflineRecoveryState()
+    {
+        ClearOfflineRecoveryPending();
+        SetLastRunFailed(false, null);
+    }
+
+    /// <summary>
     /// Persisted UTC timestamp of the last network-recovery trigger attempt, used to
     /// throttle captive portals or flapping networks across process restarts.
     /// </summary>
