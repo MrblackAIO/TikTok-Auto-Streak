@@ -35,7 +35,7 @@ public class StreakService : Service
     private PowerManager.WakeLock? _wakeLock;
     private string _baseScript = string.Empty;
     private readonly List<string> _disabledUsernames = new();
-    private const string UserNotFoundError = "User not found in chat list";
+    private bool _headerDetectionBroken = false;
 
     // ── Randomized Normal Messages state ──
     private List<string>? _shuffledNormalMessages;
@@ -339,6 +339,9 @@ public class StreakService : Service
         try
         {
             _automationStarted = false;
+            _headerDetectionBroken = false;
+            _disabledUsernames.Clear();
+            _failureAttemptsForCurrentFriend = 0;
 
             _currentFriendIndex = 0;
             var isTargetedRetry = _targetFriendIds is { Count: > 0 };
@@ -665,16 +668,11 @@ public class StreakService : Service
 
     private string GetFriendMessageScript(string target, string message, bool isGroup)
     {
-        // Escape special characters for JavaScript string literals
-        target ??= string.Empty;
-        message ??= string.Empty;
-        var escapedTarget = target.Replace("\\", "\\\\").Replace("'", "\\'").Replace("\"", "\\\"");
-        var escapedMessage = message.Replace("\\", "\\\\").Replace("'", "\\'").Replace("\"", "\\\"").Replace("\n", "\\n");
-
-        var automationScript = this._baseScript.Replace("[UserName]", escapedTarget);
-        automationScript = automationScript.Replace("[Message]", escapedMessage);
-        automationScript = automationScript.Replace("[IsGroup]", isGroup ? "true" : "false");
-        return automationScript;
+        return AutoDisablePolicy.InjectAutomationScript(
+            this._baseScript,
+            target ?? string.Empty,
+            message ?? string.Empty,
+            isGroup);
     }
 
     internal void OnMessageResult(string username, bool success, string error, int streakCount = 0)
@@ -725,11 +723,19 @@ public class StreakService : Service
         var label = friend.IsGroup ? $"Group: {friend.DisplayName}" : $"@{username}";
         if (!success)
         {
+            bool isHeaderUnreadable = AutoDisablePolicy.IsHeaderUnreadableError(error);
+            if (isHeaderUnreadable)
+            {
+                _headerDetectionBroken = true;
+                AppLog("WARN", label, "TikTok chat header could not be detected — auto-disable paused for this run");
+            }
+
+            int maxAttempts = AutoDisablePolicy.GetMaxAttemptsForError(error, MaxSendAttemptsPerFriend);
             _failureAttemptsForCurrentFriend++;
-            if (_allowSendRetries && _failureAttemptsForCurrentFriend < MaxSendAttemptsPerFriend)
+            if (_allowSendRetries && _failureAttemptsForCurrentFriend < maxAttempts)
             {
                 AppLog("RETRY", label,
-                    $"Attempt {_failureAttemptsForCurrentFriend}/{MaxSendAttemptsPerFriend}: {error}");
+                    $"Attempt {_failureAttemptsForCurrentFriend}/{maxAttempts}: {error}");
                 _mainHandler?.PostDelayed(SendCurrentFriendMessage, 3000);
                 return;
             }
@@ -738,12 +744,28 @@ public class StreakService : Service
             friend.ConsecutiveFailures++;
             AppLog("FAIL", label, error);
 
+            bool isUserNotFound = AutoDisablePolicy.IsUserNotFoundError(error);
+            if (isUserNotFound && !_isRetryOrRecoveryRun && !_headerDetectionBroken)
+            {
+                friend.ConsecutiveNotFoundDays = AutoDisablePolicy.ComputeNextMissingDays(
+                    friend.LastNotFoundDate,
+                    friend.ConsecutiveNotFoundDays,
+                    AppTime.Today);
+                friend.LastNotFoundDate = AppTime.Today;
+            }
+
             bool skipUnreachable = _settingsService.GetSkipUnreachableUsers();
-            if (skipUnreachable && error == UserNotFoundError && friend.FailureCount >= 3)
+            if (AutoDisablePolicy.ShouldAutoDisable(
+                    skipUnreachable,
+                    error,
+                    _isRetryOrRecoveryRun,
+                    _headerDetectionBroken,
+                    friend.ConsecutiveNotFoundDays))
             {
                 friend.IsEnabled = false;
                 _disabledUsernames.Add(label);
-                AppLog("DISABLED", label, "Auto-disabled — not found in chat list after 3 failed runs");
+                AppLog("DISABLED", label,
+                    $"Auto-disabled — not found in chat list for {friend.ConsecutiveNotFoundDays} consecutive days");
             }
             _settingsService.UpdateFriend(friend);
 
@@ -766,6 +788,8 @@ public class StreakService : Service
                                           && friend.LastMessageSent.Value.Date == AppTime.Today;
         friend.SuccessCount++;
         friend.ConsecutiveFailures = 0;
+        friend.ConsecutiveNotFoundDays = 0;
+        friend.LastNotFoundDate = null;
         friend.LastMessageSent = AppTime.Now;
 
         if (streakCount > 0)
@@ -930,6 +954,8 @@ public class StreakService : Service
 
             if (_disabledUsernames.Count > 0)
                 summaryParts.Add($"{_disabledUsernames.Count} disabled");
+            if (_headerDetectionBroken)
+                summaryParts.Add("chat headers unreadable — no friends auto-disabled");
             if (_cooldownSkippedCount > 0)
                 summaryParts.Add($"{_cooldownSkippedCount} already sent today");
 

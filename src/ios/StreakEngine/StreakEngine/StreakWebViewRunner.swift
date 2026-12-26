@@ -238,10 +238,11 @@ import WebKit
         RunLogStore.append("friend_start \(friend.username) index=\(friendIndex + 1)/\(friends.count)")
         scheduleFriendTimeout(for: friend)
 
-        var script = baseScript
-            .replacingOccurrences(of: "[UserName]", with: lookupName.replacingOccurrences(of: "'", with: "\\'"))
-            .replacingOccurrences(of: "[Message]", with: message.replacingOccurrences(of: "'", with: "\\'"))
-            .replacingOccurrences(of: "[IsGroup]", with: friend.isGroup ? "true" : "false")
+        var script = injectAutomationScript(
+            baseScript: baseScript,
+            target: lookupName,
+            message: message,
+            isGroup: friend.isGroup)
 
         let bridge = """
         window.StreakApp = window.StreakApp || {
@@ -266,6 +267,48 @@ import WebKit
 
             RunLogStore.append("js_eval_ok \(friend.username)")
         }
+    }
+
+    private func escapeJavaScriptString(_ value: String) -> String {
+        var result = ""
+        result.reserveCapacity(value.count + 8)
+        for ch in value {
+            switch ch {
+            case "\\": result.append("\\\\")
+            case "'": result.append("\\'")
+            case "\"": result.append("\\\"")
+            case "\r": result.append("\\r")
+            case "\n": result.append("\\n")
+            case "\t": result.append("\\t")
+            case "\u{2028}": result.append("\\u2028")
+            case "\u{2029}": result.append("\\u2029")
+            default: result.append(ch)
+            }
+        }
+        return result
+    }
+
+    private func injectAutomationScript(baseScript: String, target: String, message: String, isGroup: Bool) -> String {
+        let escapedTarget = escapeJavaScriptString(target)
+        let escapedMessage = escapeJavaScriptString(message)
+        let groupLiteral = isGroup ? "true" : "false"
+        guard let regex = try? NSRegularExpression(pattern: #"\[UserName\]|\[Message\]|\[IsGroup\]"#) else {
+            return baseScript
+        }
+        let ns = baseScript as NSString
+        var output = baseScript
+        let matches = regex.matches(in: baseScript, range: NSRange(location: 0, length: ns.length)).reversed()
+        for match in matches {
+            guard let range = Range(match.range, in: output) else { continue }
+            let token = String(output[range])
+            switch token {
+            case "[UserName]": output.replaceSubrange(range, with: escapedTarget)
+            case "[Message]": output.replaceSubrange(range, with: escapedMessage)
+            case "[IsGroup]": output.replaceSubrange(range, with: groupLiteral)
+            default: break
+            }
+        }
+        return output
     }
 
     private func pickMessage(for friend: FriendConfig) -> String {
@@ -331,6 +374,8 @@ import WebKit
                 allFriends[idx].lastMessageSent = Date()
                 allFriends[idx].successCount += 1
                 allFriends[idx].consecutiveFailures = 0
+                allFriends[idx].consecutiveNotFoundDays = 0
+                allFriends[idx].lastNotFoundDate = nil
             } else {
                 allFriends[idx].failureCount += 1
                 allFriends[idx].consecutiveFailures += 1

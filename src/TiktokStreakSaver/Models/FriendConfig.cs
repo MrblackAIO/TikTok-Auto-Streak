@@ -47,6 +47,18 @@ public class FriendConfig
     public int ConsecutiveFailures { get; set; }
 
     /// <summary>
+    /// Number of consecutive distinct calendar days this entry was genuinely missing
+    /// from the chat list on a non-retry run with working header detection.
+    /// </summary>
+    public int ConsecutiveNotFoundDays { get; set; }
+
+    /// <summary>
+    /// Most recent calendar date when this entry was genuinely missing from the chat list
+    /// on a non-retry run with working header detection.
+    /// </summary>
+    public DateTime? LastNotFoundDate { get; set; }
+
+    /// <summary>
     /// Verified consecutive streak count read directly from TikTok DM badge.
     /// </summary>
     public int StreakCount { get; set; }

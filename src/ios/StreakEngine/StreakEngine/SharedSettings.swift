@@ -9,6 +9,8 @@ public struct FriendConfig: Codable {
     public var successCount: Int
     public var failureCount: Int
     public var consecutiveFailures: Int
+    public var consecutiveNotFoundDays: Int
+    public var lastNotFoundDate: Date?
     public var isGroup: Bool
 
     enum CodingKeys: String, CodingKey {
@@ -20,6 +22,8 @@ public struct FriendConfig: Codable {
         case successCount = "SuccessCount"
         case failureCount = "FailureCount"
         case consecutiveFailures = "ConsecutiveFailures"
+        case consecutiveNotFoundDays = "ConsecutiveNotFoundDays"
+        case lastNotFoundDate = "LastNotFoundDate"
         case isGroup = "IsGroup"
     }
 
@@ -33,6 +37,8 @@ public struct FriendConfig: Codable {
         successCount = try container.decodeIfPresent(Int.self, forKey: .successCount) ?? 0
         failureCount = try container.decodeIfPresent(Int.self, forKey: .failureCount) ?? 0
         consecutiveFailures = try container.decodeIfPresent(Int.self, forKey: .consecutiveFailures) ?? 0
+        consecutiveNotFoundDays = try container.decodeIfPresent(Int.self, forKey: .consecutiveNotFoundDays) ?? 0
+        lastNotFoundDate = try container.decodeIfPresent(Date.self, forKey: .lastNotFoundDate)
         isGroup = try container.decodeIfPresent(Bool.self, forKey: .isGroup) ?? false
     }
 
@@ -46,6 +52,8 @@ public struct FriendConfig: Codable {
         try container.encode(successCount, forKey: .successCount)
         try container.encode(failureCount, forKey: .failureCount)
         try container.encode(consecutiveFailures, forKey: .consecutiveFailures)
+        try container.encode(consecutiveNotFoundDays, forKey: .consecutiveNotFoundDays)
+        try container.encodeIfPresent(lastNotFoundDate, forKey: .lastNotFoundDate)
         try container.encode(isGroup, forKey: .isGroup)
     }
 }

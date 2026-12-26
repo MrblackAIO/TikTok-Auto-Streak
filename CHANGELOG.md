@@ -7,6 +7,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [2.0.24] - 2026-12-26
+
+### Fixed
+- **TikTok `dm-new-*` Chat Automation & Header Detection**: Replaced the union `querySelectorAll` selector in `tiktok_automation.js` (which matched `dm-new-conversation-list`, avatars, nicknames, unread badges, and `...` buttons) with sequential exact-first `[data-e2e='dm-new-conversation-item']` matching; added direct `dm-new-chatbox` header detection (`chat-uniqueid` / header `a[href*="/@"]` / `dm-new-chat-nickname` for groups) while strictly excluding `dm-new-message-list` / `[role="log"]`; fixed `findChatListContainer()` and `isInsideChatList()` escaping into shared wrappers; updated virtualized list scrolling (`~80%` viewport step with `data-conv-id` deduplication); removed unsafe preview `@mention` shortcut; added 3-step post-click header polling, Draft.js empty-`_onPaste` fallback to `execCommand`, empty-editor failure reporting, and one-shot `[DIAG-HEADER]` diagnostics.
+- **Premature Auto-Disable & Retry Caps**: Added `AutoDisablePolicy` (Option A): auto-disable now requires `SkipUnreachable == true`, `User not found in chat list`, non-retry run, working header detection, and **3 consecutive distinct calendar days** (`ConsecutiveNotFoundDays` / `LastNotFoundDate` in `FriendConfig` and Swift `SharedSettings`); capped in-run retries at `1` for unreadable headers, `2` for missing users, and `4` for transient send/input errors.
+- **JS Escaping & Single-Pass Placeholder Injection**: Fixed Android (`StreakService`) and iOS (`StreakWebViewRunner`) script injection to safely escape `\`, `'`, `"`, `\r`, `\n`, `\t`, `\u2028`, `\u2029` and perform single-pass replacement for `[UserName]`, `[Message]`, and `[IsGroup]`.
+
+### Added
+- **Unit Tests**: Added `AutoDisablePolicyTests` covering Option A auto-disable guards, retry caps, and JS escaping/injection.
+
 ## [2.0.22] - 2026-12-10
 
 ### Fixed
