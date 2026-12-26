@@ -27,6 +27,10 @@ import WebKit
     private var friendTimeoutWork: DispatchWorkItem?
     private var pendingFriendUsername: String?
     private var didFinishRun = false
+    private var pageLoadAttempts = 0
+    private var lastMainFrameHttpStatus = 0
+    private let maxPageLoadAttempts = 3
+    private let messagesUrlClean = "https://www.tiktok.com/messages"
     private let settings = SharedSettings.shared
 
     private override init() {
@@ -38,6 +42,8 @@ import WebKit
         friendIndex = 0
         messagesLoaded = false
         didFinishRun = false
+        pageLoadAttempts = 0
+        lastMainFrameHttpStatus = 0
         runStartedAt = Date()
         runResult = StreakRunResult(runTime: Date(), duration: nil, success: true, errorMessage: nil, friendResults: [])
 
@@ -154,9 +160,10 @@ import WebKit
 
         scheduleMessagesTimeout()
         CookieImporter.apply(cookies: cookies, to: config.websiteDataStore.httpCookieStore) { [weak self] in
-            guard let self, let url = URL(string: SharedConstants.messagesUrl) else { return }
-            RunLogStore.append("loading_messages")
-            self.webView?.load(URLRequest(url: url))
+            guard let self, let url = URL(string: self.messagesUrlClean) else { return }
+            self.pageLoadAttempts = 1
+            RunLogStore.append("loading_messages url=\(self.messagesUrlClean) attempt=1/\(self.maxPageLoadAttempts)")
+            self.webView?.load(URLRequest(url: url, cachePolicy: .useProtocolCachePolicy))
         }
     }
 
@@ -179,10 +186,27 @@ import WebKit
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    public func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        if navigationResponse.isForMainFrame, let http = navigationResponse.response as? HTTPURLResponse {
+            lastMainFrameHttpStatus = http.statusCode
+            if http.statusCode >= 400 {
+                RunLogStore.append("nav_http_error status=\(http.statusCode) url=\(http.url?.absoluteString ?? "")")
+            }
+        }
+        decisionHandler(.allow)
+    }
+
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard let url = webView.url?.absoluteString.lowercased() else { return }
-        RunLogStore.append("nav_finish \(url)")
-        Self.logger.info("nav_finish \(url, privacy: .public)")
+        RunLogStore.append("nav_finish \(url) httpStatus=\(lastMainFrameHttpStatus)")
+        Self.logger.info("nav_finish \(url, privacy: .public) httpStatus=\(self.lastMainFrameHttpStatus)")
+
+        if lastMainFrameHttpStatus >= 400 && url.contains("/messages") {
+            let status = lastMainFrameHttpStatus
+            lastMainFrameHttpStatus = 0
+            tryReloadMessagesOrFail(reason: "TikTok returned HTTP \(status)")
+            return
+        }
 
         if url.contains("/login") {
             settings.setBool(SharedConstants.authRequiredKey, true)
@@ -320,6 +344,34 @@ import WebKit
         return settings.resolveMessage(for: friend)
     }
 
+    private func isPageLoadError(_ error: String?) -> Bool {
+        guard let err = error?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+        return err.hasPrefix("TikTok edge/server error page") || err.hasPrefix("TikTok verification or access block")
+    }
+
+    private func tryReloadMessagesOrFail(reason: String) {
+        guard !didFinishRun else { return }
+        if pageLoadAttempts >= maxPageLoadAttempts {
+            failRun(
+                reason: SharedConstants.failureNavigationFailed,
+                message: reason,
+                notifyTitle: "Streak Saver — TikTok Error",
+                notifyBody: "\(reason). Please try again shortly.")
+            return
+        }
+        pageLoadAttempts += 1
+        messagesLoaded = false
+        lastMainFrameHttpStatus = 0
+        let delay: TimeInterval = pageLoadAttempts == 2 ? 4.0 : 8.0
+        let targetUrlStr = pageLoadAttempts == 2 ? SharedConstants.messagesUrl : messagesUrlClean
+        RunLogStore.append("reload_messages attempt=\(pageLoadAttempts)/\(maxPageLoadAttempts) delay=\(Int(delay))s reason=\(reason)")
+        scheduleMessagesTimeout()
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, !self.didFinishRun, let url = URL(string: targetUrlStr) else { return }
+            self.webView?.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
+        }
+    }
+
     public func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let body = message.body as? [String: Any],
               let type = body["t"] as? String else { return }
@@ -335,6 +387,11 @@ import WebKit
             pendingFriendUsername = nil
             let ok = (body["ok"] as? Bool) ?? false
             let err = body["err"] as? String
+            if !ok && isPageLoadError(err) {
+                RunLogStore.append("page_error \(err ?? "")")
+                tryReloadMessagesOrFail(reason: err ?? "TikTok edge/server error page")
+                return
+            }
             RunLogStore.append("friend_done \(friend.username) ok=\(ok) err=\(err ?? "")")
             recordFriendResult(friend: friend, success: ok, error: err)
             friendIndex += 1

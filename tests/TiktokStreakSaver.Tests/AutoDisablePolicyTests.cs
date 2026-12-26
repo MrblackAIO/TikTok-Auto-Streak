@@ -9,10 +9,25 @@ public class AutoDisablePolicyTests
     public void GetMaxAttemptsForError_CapsHeaderAndUserNotFoundAndPreservesTransient()
     {
         Assert.Equal(1, AutoDisablePolicy.GetMaxAttemptsForError(AutoDisablePolicy.HeaderUnreadableError, 4));
+        Assert.Equal(1, AutoDisablePolicy.GetMaxAttemptsForError(AutoDisablePolicy.PageEdgeError, 4));
+        Assert.Equal(1, AutoDisablePolicy.GetMaxAttemptsForError($"{AutoDisablePolicy.PageEdgeError}: Reference #221.abc", 4));
+        Assert.Equal(1, AutoDisablePolicy.GetMaxAttemptsForError(AutoDisablePolicy.PageBlockedError, 4));
         Assert.Equal(2, AutoDisablePolicy.GetMaxAttemptsForError(AutoDisablePolicy.UserNotFoundError, 4));
+        Assert.Equal(2, AutoDisablePolicy.GetMaxAttemptsForError(AutoDisablePolicy.NoChatItemsError, 4));
         Assert.Equal(1, AutoDisablePolicy.GetMaxAttemptsForError(AutoDisablePolicy.UserNotFoundError, 1));
         Assert.Equal(4, AutoDisablePolicy.GetMaxAttemptsForError("Message input not found", 4));
         Assert.Equal(4, AutoDisablePolicy.GetMaxAttemptsForError("Failed to insert message text", 4));
+    }
+
+    [Fact]
+    public void IsPageLoadError_RecognizesEdgeAndBlockErrorsWithDetails()
+    {
+        Assert.True(AutoDisablePolicy.IsPageLoadError(AutoDisablePolicy.PageEdgeError));
+        Assert.True(AutoDisablePolicy.IsPageLoadError($"{AutoDisablePolicy.PageEdgeError}: Reference #221.46fbe7da.1798262386.466d9b60"));
+        Assert.True(AutoDisablePolicy.IsPageLoadError(AutoDisablePolicy.PageBlockedError));
+        Assert.False(AutoDisablePolicy.IsPageLoadError(AutoDisablePolicy.UserNotFoundError));
+        Assert.False(AutoDisablePolicy.IsPageLoadError(AutoDisablePolicy.HeaderUnreadableError));
+        Assert.False(AutoDisablePolicy.IsPageLoadError(null));
     }
 
     [Fact]
@@ -82,6 +97,20 @@ public class AutoDisablePolicyTests
         Assert.False(AutoDisablePolicy.ShouldAutoDisable(
             skipUnreachable: true,
             error: "No chat items found after wait",
+            isRetryOrRecoveryRun: false,
+            headerDetectionBroken: false,
+            consecutiveNotFoundDays: 5));
+
+        Assert.False(AutoDisablePolicy.ShouldAutoDisable(
+            skipUnreachable: true,
+            error: $"{AutoDisablePolicy.PageEdgeError}: Reference #221.46fbe7da",
+            isRetryOrRecoveryRun: false,
+            headerDetectionBroken: false,
+            consecutiveNotFoundDays: 5));
+
+        Assert.False(AutoDisablePolicy.ShouldAutoDisable(
+            skipUnreachable: true,
+            error: AutoDisablePolicy.PageBlockedError,
             isRetryOrRecoveryRun: false,
             headerDetectionBroken: false,
             consecutiveNotFoundDays: 5));

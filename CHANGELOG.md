@@ -7,6 +7,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [2.0.25] - 2026-12-26
+
+### Fixed
+- **Akamai / Edge Error Detection & Dead-Page Loop (`errors.edgesuite.net` / `Reference #221`)**: Added main-frame `OnReceivedHttpError` and `OnReceivedError` detection plus `OnPageStarted` reset in Android `StreakService`, HTTP status logging via `WKNavigationResponse` in iOS `StreakWebViewRunner`, and immediate Akamai/verification-block detection (`detectPageError()`) in `tiktok_automation.js`.
+- **Clean-URL & Cache-Busting Reload Recovery**: Switched initial WebView load to `https://www.tiktok.com/messages` (matching Chrome, without `?lang=en`), added bounded 3-attempt reload recovery with backoff (`4s` / `8s`, alternating `?lang=en` and clearing HTTP cache only — preserving session cookies/UA), and guarded the stall timer with `_navGeneration`.
+- **No Friend Penalization on Page/CDN Errors**: Added `PageEdgeError`, `PageBlockedError`, and `NoChatItemsError` rules in `AutoDisablePolicy` (attempt cap `1` for page/edge errors, `2` for `NoChatItemsError`) so failed page loads abort cleanly without incrementing per-friend failure counts or looping across the friend list.
+
 ## [2.0.24] - 2026-12-26
 
 ### Fixed

@@ -37,6 +37,14 @@ public class StreakService : Service
     private readonly List<string> _disabledUsernames = new();
     private bool _headerDetectionBroken = false;
 
+    private const string MessagesUrlClean = "https://www.tiktok.com/messages";
+    private const string MessagesUrlLangEn = "https://www.tiktok.com/messages?lang=en";
+    private const int MaxPageLoadAttempts = 3;
+    private int _pageLoadAttempts = 0;
+    private int _navGeneration = 0;
+    private int _lastMainFrameHttpStatus = 0;
+    private string? _lastMainFrameError = null;
+
     // ── Randomized Normal Messages state ──
     private List<string>? _shuffledNormalMessages;
     private int _normalMessageIndex = 0;
@@ -342,6 +350,10 @@ public class StreakService : Service
             _headerDetectionBroken = false;
             _disabledUsernames.Clear();
             _failureAttemptsForCurrentFriend = 0;
+            _pageLoadAttempts = 0;
+            _navGeneration = 0;
+            _lastMainFrameHttpStatus = 0;
+            _lastMainFrameError = null;
 
             _currentFriendIndex = 0;
             var isTargetedRetry = _targetFriendIds is { Count: > 0 };
@@ -466,32 +478,7 @@ public class StreakService : Service
 
                     _webView.SetWebViewClient(new StreakWebViewClient(this));
                     _webView.AddJavascriptInterface(new StreakJsInterface(this), "StreakApp");
-                    _webView.LoadUrl("https://www.tiktok.com/messages?lang=en");
-
-                    _mainHandler.PostDelayed(() =>
-                    {
-                        if (!(_webView?.Url ?? "").Contains("tiktok.com/messages"))
-                        {
-                            _webView?.LoadUrl("https://www.tiktok.com/messages?lang=en");
-                            _mainHandler.PostDelayed(() =>
-                            {
-                                if (!(_webView?.Url ?? "").Contains("tiktok.com/messages"))
-                                {
-                                    if (OfflineRecoveryPolicy.ShouldMarkNoNetworkForNavigationFailure(
-                                            NetworkConnectivity.HasWifiOrCellularInternet(this),
-                                            NetworkConnectivity.HasWifiOrCellularValidatedInternet(this)))
-                                    {
-                                        AppLog("NETWORK", "-", "Navigation failed without validated internet — arming offline recovery");
-                                        CompleteSkippedNoNetwork();
-                                    }
-                                    else
-                                    {
-                                        CompleteService(false, "Could not navigate to tiktok.com/messages");
-                                    }
-                                }
-                            }, 5000);
-                        }
-                    }, 5000);
+                    LoadMessagesAttempt(attemptNumber: 1, useCacheBust: false, clearHttpCache: false, url: MessagesUrlClean);
                 }
                 catch (Exception ex)
                 {
@@ -515,8 +502,134 @@ public class StreakService : Service
         });
     }
 
+    private void LoadMessagesAttempt(int attemptNumber, bool useCacheBust, bool clearHttpCache, string url)
+    {
+        if (_isCancelRequested || _isCompleted || _webView == null) return;
+
+        _pageLoadAttempts = attemptNumber;
+        _automationStarted = false;
+        _lastMainFrameHttpStatus = 0;
+        _lastMainFrameError = null;
+        int navGen = ++_navGeneration;
+
+        try
+        {
+            if (clearHttpCache)
+            {
+                // Clear HTTP cache only (includeDiskFiles: false keeps session cookies/localStorage intact).
+                _webView.ClearCache(false);
+                AppLog("RECOVERY", "-", "Cleared WebView HTTP cache (session cookies preserved)");
+            }
+
+            _webView.Settings.CacheMode = useCacheBust ? CacheModes.NoCache : CacheModes.Normal;
+            AppLog("NAVIGATION", "-", $"Loading {url} (attempt {attemptNumber}/{MaxPageLoadAttempts}, cache={(useCacheBust ? "no-cache" : "normal")})");
+            _webView.LoadUrl(url);
+
+            _mainHandler?.PostDelayed(() =>
+            {
+                if (_isCancelRequested || _isCompleted || navGen != _navGeneration || _automationStarted)
+                    return;
+
+                var currentUrl = _webView?.Url ?? "";
+                if (!currentUrl.Contains("tiktok.com/messages"))
+                {
+                    if (OfflineRecoveryPolicy.ShouldMarkNoNetworkForNavigationFailure(
+                            NetworkConnectivity.HasWifiOrCellularInternet(this),
+                            NetworkConnectivity.HasWifiOrCellularValidatedInternet(this)))
+                    {
+                        AppLog("NETWORK", "-", "Navigation failed without validated internet — arming offline recovery");
+                        CompleteSkippedNoNetwork();
+                        return;
+                    }
+
+                    TryReloadMessagesPageOrFail("Could not navigate to tiktok.com/messages");
+                }
+            }, 15000);
+        }
+        catch (Exception ex)
+        {
+            TryReloadMessagesPageOrFail($"WebView load error: {ex.Message}");
+        }
+    }
+
+    private void TryReloadMessagesPageOrFail(string reason)
+    {
+        if (_isCancelRequested || _isCompleted) return;
+
+        if (_pageLoadAttempts >= MaxPageLoadAttempts)
+        {
+            if (OfflineRecoveryPolicy.ShouldMarkNoNetworkForNavigationFailure(
+                    NetworkConnectivity.HasWifiOrCellularInternet(this),
+                    NetworkConnectivity.HasWifiOrCellularValidatedInternet(this)))
+            {
+                AppLog("NETWORK", "-", $"Aborting after {_pageLoadAttempts}/{MaxPageLoadAttempts} attempts without validated internet — arming offline recovery");
+                CompleteSkippedNoNetwork();
+                return;
+            }
+
+            AppLog("FAIL", "-", $"Aborting run after {_pageLoadAttempts}/{MaxPageLoadAttempts} page attempts: {reason} (no friends modified)");
+            CompleteService(false, $"{reason}. Please try again shortly or switch networks.");
+            return;
+        }
+
+        int nextAttempt = _pageLoadAttempts + 1;
+        int delayMs = nextAttempt == 2 ? 4000 : 8000;
+        string nextUrl = nextAttempt == 2 ? MessagesUrlLangEn : MessagesUrlClean;
+        bool clearHttpCache = nextAttempt >= 3;
+        int scheduledGen = ++_navGeneration;
+        _automationStarted = false;
+
+        AppLog("RECOVERY", "-", $"{reason} — reloading in {delayMs / 1000}s (attempt {nextAttempt}/{MaxPageLoadAttempts}, url={nextUrl})");
+        UpdateNotification($"TikTok error — retrying load ({nextAttempt}/{MaxPageLoadAttempts})...");
+
+        _mainHandler?.PostDelayed(() =>
+        {
+            if (_isCancelRequested || _isCompleted || scheduledGen != _navGeneration)
+                return;
+
+            LoadMessagesAttempt(nextAttempt, useCacheBust: true, clearHttpCache: clearHttpCache, url: nextUrl);
+        }, delayMs);
+    }
+
+    internal void OnMainFrameStarted(string url)
+    {
+        if (url.Contains("tiktok.com/messages", StringComparison.OrdinalIgnoreCase))
+        {
+            _lastMainFrameHttpStatus = 0;
+            _lastMainFrameError = null;
+        }
+    }
+
+    internal void OnMainFrameHttpError(int statusCode, string url)
+    {
+        _lastMainFrameHttpStatus = statusCode;
+        _lastMainFrameError = $"HTTP {statusCode}";
+        AppLog("HTTP", "-", $"Main frame HTTP {statusCode} on {url}");
+    }
+
+    internal void OnMainFrameError(string errorCode, string description, string url)
+    {
+        _lastMainFrameError = $"{errorCode}: {description}";
+        AppLog("HTTP", "-", $"Main frame error ({errorCode}) on {url}: {description}");
+    }
+
     internal void OnPageLoaded(string url)
     {
+        if (_isCancelRequested || _isCompleted) return;
+
+        var statusText = _lastMainFrameHttpStatus > 0 ? $"HTTP {_lastMainFrameHttpStatus}" : "ok";
+        AppLog("NAVIGATION", "-", $"Loaded URL={url} ({statusText})");
+
+        if (_lastMainFrameHttpStatus >= 400 || !string.IsNullOrEmpty(_lastMainFrameError))
+        {
+            if (_automationStarted) return;
+            var reason = _lastMainFrameHttpStatus >= 400
+                ? $"TikTok returned HTTP {_lastMainFrameHttpStatus}"
+                : $"WebView load error ({_lastMainFrameError})";
+            TryReloadMessagesPageOrFail(reason);
+            return;
+        }
+
         // Check if we're on the messages page
         if (url.Contains("tiktok.com/messages"))
         {
@@ -723,6 +836,14 @@ public class StreakService : Service
         var label = friend.IsGroup ? $"Group: {friend.DisplayName}" : $"@{username}";
         if (!success)
         {
+            if (AutoDisablePolicy.IsPageLoadError(error))
+            {
+                // Page/CDN/verification error: reload at service level and do NOT penalize or disable this friend.
+                _failureAttemptsForCurrentFriend = 0;
+                TryReloadMessagesPageOrFail(error);
+                return;
+            }
+
             bool isHeaderUnreadable = AutoDisablePolicy.IsHeaderUnreadableError(error);
             if (isHeaderUnreadable)
             {
@@ -1070,12 +1191,41 @@ public class StreakService : Service
             _service = service;
         }
 
+        public override void OnPageStarted(WebView? view, string? url, global::Android.Graphics.Bitmap? favicon)
+        {
+            base.OnPageStarted(view, url, favicon);
+            if (!string.IsNullOrEmpty(url))
+            {
+                _service.OnMainFrameStarted(url);
+            }
+        }
+
         public override void OnPageFinished(WebView? view, string? url)
         {
             base.OnPageFinished(view, url);
             if (!string.IsNullOrEmpty(url))
             {
                 _service.OnPageLoaded(url);
+            }
+        }
+
+        public override void OnReceivedHttpError(WebView? view, IWebResourceRequest? request, WebResourceResponse? errorResponse)
+        {
+            base.OnReceivedHttpError(view, request, errorResponse);
+            if (request?.IsForMainFrame == true && errorResponse != null)
+            {
+                var url = request.Url?.ToString() ?? string.Empty;
+                _service.OnMainFrameHttpError(errorResponse.StatusCode, url);
+            }
+        }
+
+        public override void OnReceivedError(WebView? view, IWebResourceRequest? request, WebResourceError? error)
+        {
+            base.OnReceivedError(view, request, error);
+            if (request?.IsForMainFrame == true && error != null)
+            {
+                var url = request.Url?.ToString() ?? string.Empty;
+                _service.OnMainFrameError(error.ErrorCode.ToString(), error.Description ?? string.Empty, url);
             }
         }
 

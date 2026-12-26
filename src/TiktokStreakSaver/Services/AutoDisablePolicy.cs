@@ -13,6 +13,9 @@ public static class AutoDisablePolicy
 {
     public const string UserNotFoundError = "User not found in chat list";
     public const string HeaderUnreadableError = "Unable to read chat header username";
+    public const string PageEdgeError = "TikTok edge/server error page";
+    public const string PageBlockedError = "TikTok verification or access block";
+    public const string NoChatItemsError = "No chat items found after wait";
     public const int DefaultMissingDaysThreshold = 3;
 
     public static bool IsUserNotFoundError(string? error) =>
@@ -21,18 +24,32 @@ public static class AutoDisablePolicy
     public static bool IsHeaderUnreadableError(string? error) =>
         string.Equals(error?.Trim(), HeaderUnreadableError, StringComparison.Ordinal);
 
+    public static bool IsPageLoadError(string? error)
+    {
+        if (string.IsNullOrWhiteSpace(error))
+            return false;
+
+        var trimmed = error.Trim();
+        return trimmed.StartsWith(PageEdgeError, StringComparison.Ordinal)
+            || trimmed.StartsWith(PageBlockedError, StringComparison.Ordinal);
+    }
+
+    public static bool IsNoChatItemsError(string? error) =>
+        string.Equals(error?.Trim(), NoChatItemsError, StringComparison.Ordinal);
+
     /// <summary>
     /// Returns the maximum in-run attempts for a given error message:
+    /// - PageEdgeError / PageBlockedError: 1 (abort/reload page at service level, never loop per friend)
     /// - HeaderUnreadableError: 1 (fail fast instead of re-scanning the entire list)
-    /// - UserNotFoundError: at most 2 (1 initial scan + 1 retry)
+    /// - UserNotFoundError / NoChatItemsError: at most 2 (1 initial + 1 retry)
     /// - All other transient errors: <paramref name="defaultMaxAttempts"/>
     /// </summary>
     public static int GetMaxAttemptsForError(string? error, int defaultMaxAttempts)
     {
-        if (IsHeaderUnreadableError(error))
+        if (IsPageLoadError(error) || IsHeaderUnreadableError(error))
             return 1;
 
-        if (IsUserNotFoundError(error))
+        if (IsUserNotFoundError(error) || IsNoChatItemsError(error))
             return Math.Min(Math.Max(1, defaultMaxAttempts), 2);
 
         return Math.Max(1, defaultMaxAttempts);

@@ -20,6 +20,8 @@
 
     var HEADER_UNREADABLE_ERROR = 'Unable to read chat header username';
     var USER_NOT_FOUND_ERROR = 'User not found in chat list';
+    var PAGE_EDGE_ERROR = 'TikTok edge/server error page';
+    var PAGE_BLOCKED_ERROR = 'TikTok verification or access block';
 
     var log = function (msg) {
         if (typeof StreakApp == 'undefined') {
@@ -154,6 +156,36 @@
         if (foundNodes === 0) {
             log('[USERNAME-SEARCH] CRITICAL: "' + userName + '" not found anywhere in DOM!');
         }
+    };
+
+    var detectPageError = function () {
+        var bodyText = (document.body && (document.body.innerText || document.body.textContent)) || '';
+        var trimmed = bodyText.trim();
+        var lower = trimmed.toLowerCase();
+
+        var isAkamaiEdgeError =
+            lower.indexOf('errors.edgesuite.net') !== -1 ||
+            lower.indexOf('an error occurred while processing your request') !== -1 ||
+            (lower.indexOf('access denied') !== -1 && trimmed.length < 600);
+
+        if (isAkamaiEdgeError) {
+            var refMatch = trimmed.match(/Reference\s*#([a-zA-Z0-9._-]+)/i);
+            var refDetail = refMatch && refMatch[1] ? (': Reference #' + refMatch[1]) : '';
+            log('[PAGE-ERROR] Akamai/edge error detected' + refDetail + ' (len=' + trimmed.length + ')');
+            return PAGE_EDGE_ERROR + refDetail;
+        }
+
+        if (trimmed.length > 0 && trimmed.length < 400) {
+            if (lower.indexOf('captcha') !== -1 ||
+                lower.indexOf('verify to continue') !== -1 ||
+                lower.indexOf('drag the slider') !== -1 ||
+                lower.indexOf('account suspended') !== -1) {
+                log('[PAGE-ERROR] Verification/block page detected (len=' + trimmed.length + ')');
+                return PAGE_BLOCKED_ERROR;
+            }
+        }
+
+        return '';
     };
 
     var dumpFullDiagnostics = function () {
@@ -1002,6 +1034,12 @@
             dumpEnvironment();
             log('[INIT] Target user: ' + userName);
 
+            var earlyPageError = detectPageError();
+            if (earlyPageError) {
+                reportError(earlyPageError);
+                return;
+            }
+
             var activeInput = findMessageInput();
             var preCheckName = isGroup ? findCurrentChatName() : findCurrentChatUsername();
             if (preCheckName) {
@@ -1036,6 +1074,12 @@
                     return;
                 }
 
+                var cp2PageError = detectPageError();
+                if (cp2PageError) {
+                    reportError(cp2PageError);
+                    return;
+                }
+
                 log('[CHECKPOINT-2S] Zero items found, running full diagnostics...');
                 dumpFullDiagnostics();
                 log('[CHECKPOINT-2S] Scheduling retry in 5 more seconds...');
@@ -1048,6 +1092,12 @@
                     if (chatItems.length > 0) {
                         log('[CHECKPOINT-7S] Items found on retry, starting chat scan');
                         checkNextChat();
+                        return;
+                    }
+
+                    var cp7PageError = detectPageError();
+                    if (cp7PageError) {
+                        reportError(cp7PageError);
                         return;
                     }
 
